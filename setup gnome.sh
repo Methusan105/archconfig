@@ -6,6 +6,7 @@ trap '
     echo ""
     echo "====================================="
     echo "ERROR on line $LINENO"
+    echo "  command: $BASH_COMMAND"
     echo "====================================="
     stty sane 2>/dev/null || true
     exit 1
@@ -13,7 +14,6 @@ trap '
 
 export MAKEFLAGS="-j$(nproc)"
 export GIT_TERMINAL_PROMPT=0
-export PIP_BREAK_SYSTEM_PACKAGES=1
 
 #################################################
 # SCRIPT LOCATION
@@ -136,9 +136,12 @@ pacman -Syu --needed --noconfirm \
 
 echo "=== Configuring MethuRepo ==="
 
-sed -i \
-    '/^[[:space:]]*\[methurepos\][[:space:]]*$/,/^[[:space:]]*Server[[:space:]]*=/d' \
-    /etc/pacman.conf
+awk '
+    /^\[methurepos\]/ { inblock = 1; next }
+    inblock && /^\[/ { inblock = 0 }
+    !inblock
+' /etc/pacman.conf > /etc/pacman.conf.new
+mv /etc/pacman.conf.new /etc/pacman.conf
 
 if ! grep -q '^\[methurepos\]' /etc/pacman.conf; then
     cat >> /etc/pacman.conf <<'EOF'
@@ -156,7 +159,7 @@ pacman -Syu --noconfirm
 echo "=== Installing MethuRepo packages ==="
 
 pacman -S --needed --noconfirm \
-    process-lasso-linux \
+    argus-lasso-bin \
     archconfig-cli \
     ffmpeg-gui-ver-methu \
     github-release-downloader \
@@ -246,7 +249,7 @@ pacman -S --needed --noconfirm zram-generator
 
 cat > /etc/systemd/zram-generator.conf <<'EOF'
 [zram0]
-zram-size = 16384
+zram-size = min(ram, 16384)
 compression-algorithm = zstd
 EOF
 
@@ -267,11 +270,12 @@ echo ""
 
 echo "=== Installing undervolt ==="
 
-python3 -m pip install --break-system-packages undervolt
+python3 -m venv /opt/undervolt
+/opt/undervolt/bin/pip install --quiet --upgrade pip undervolt
 
-UNDERVOLT="$(command -v undervolt || true)"
+UNDERVOLT=/opt/undervolt/bin/undervolt
 
-if [[ -n "$UNDERVOLT" ]]; then
+if [[ -x "$UNDERVOLT" ]]; then
     echo "undervolt found at: $UNDERVOLT"
 
     cat > /etc/systemd/system/undervolt.service <<EOF
@@ -433,20 +437,60 @@ touch "$CUSTOM_FILE"
 sed -i '/menuentry "Arch Linux Installer ISO"/,/^}/d' "$CUSTOM_FILE"
 sed -i '/menuentry "Windows Installer"/,/^}/d' "$CUSTOM_FILE"
 
-cat >> "$CUSTOM_FILE" <<'EOF'
+# Both entries point at filesystem UUIDs instead of a hardcoded hd0,gpt7, so
+# they keep working after a re-partition. Show this machine's layout with:
+#   lsblk -o NAME,SIZE,FSTYPE,UUID,LABEL
+#
+#   ISO_UUID       filesystem that holds archlinux-x86_64.iso at its root.
+#                  Nothing sensible to guess here - set it or the entry is skipped.
+#   WIN_ESP_UUID   the *Windows* ESP. This laptop has two vfat partitions, so it
+#                  is auto-detected as the only vfat that is not Arch's own ESP
+#                  (the one mounted at $EFI_DIR); override it if that guess is wrong.
+#
+# A value that cannot be resolved skips its entry with a warning rather than
+# writing a menu entry that fails at boot.
+ISO_UUID="${ISO_UUID:-}"
+WIN_ESP_UUID="${WIN_ESP_UUID:-}"
+
+ARCH_ESP_UUID="$(blkid -s UUID -o value "$(findmnt -no SOURCE "$EFI_DIR")" 2>/dev/null || true)"
+
+if [[ -z "$WIN_ESP_UUID" ]]; then
+    mapfile -t NON_ARCH_ESP < <(lsblk -rno NAME,FSTYPE,UUID | awk -v arch="$ARCH_ESP_UUID" '$2 == "vfat" && $3 != arch && $3 != "" { print $3 }')
+    if [[ ${#NON_ARCH_ESP[@]} -eq 1 ]]; then
+        WIN_ESP_UUID="${NON_ARCH_ESP[0]}"
+    fi
+fi
+
+if [[ -n "$ISO_UUID" ]]; then
+    cat >> "$CUSTOM_FILE" <<'EOF'
 menuentry "Arch Linux Installer ISO" --id arch-installer {
+    set iso_uuid="__ISO_UUID__"
     set iso_path="/archlinux-x86_64.iso"
-    loopback loop (hd0,gpt7)$iso_path
-    linux (loop)/arch/boot/x86_64/vmlinuz-linux img_dev=/dev/nvme0n1p7 img_loop=$iso_path
+    search --no-floppy --fs-uuid --set=root $iso_uuid
+    loopback loop ($root)$iso_path
+    linux (loop)/arch/boot/x86_64/vmlinuz-linux img_dev=/dev/disk/by-uuid/$iso_uuid img_loop=$iso_path
     initrd (loop)/arch/boot/x86_64/initramfs-linux.img
 }
+EOF
+    sed -i "s|__ISO_UUID__|$ISO_UUID|g" "$CUSTOM_FILE"
+else
+    echo "WARNING: ISO_UUID is unset; skipping the Arch installer ISO entry."
+fi
+
+if [[ -n "$WIN_ESP_UUID" ]]; then
+    cat >> "$CUSTOM_FILE" <<'EOF'
 menuentry "Windows Installer" {
     insmod part_gpt
     insmod fat
-    search --no-floppy --fs-uuid --set=root 02D4-2D14
+    search --no-floppy --fs-uuid --set=root __WIN_ESP_UUID__
     chainloader /efi/boot/bootx64.efi
 }
 EOF
+    sed -i "s|__WIN_ESP_UUID__|$WIN_ESP_UUID|g" "$CUSTOM_FILE"
+else
+    echo "WARNING: could not pick a Windows ESP; skipping the Windows installer entry."
+fi
+
 chmod +x "$CUSTOM_FILE"
 
 echo "=== Generating GRUB configuration ==="
@@ -457,15 +501,17 @@ grub-mkconfig -o /boot/grub/grub.cfg
 #################################################
 
 echo "=== Configuring fish aliases ==="
-function add_aliases
-    set -l target_rc "$argv[1]"
-    
-    # Ensure the target file's parent directory exists and touch the file
-    mkdir -p (dirname "$target_rc")
+write_fish_config() {
+    local target_rc="$1"
+
+    mkdir -p "$(dirname -- "$target_rc")"
     touch "$target_rc"
-    
-    if not grep -q '# Methu Windows shortcuts' "$target_rc"
-        cat >> "$target_rc" <<'EOF'
+
+    if grep -q '# Methu Windows shortcuts' "$target_rc"; then
+        return 0
+    fi
+
+    cat >> "$target_rc" <<'EOF'
 
 #
 # ~/.config/fish/config.fish
@@ -477,7 +523,15 @@ alias grep 'grep --color=auto'
 
 # Simple Shortcuts / Functions
 alias cleaninstall 'sudo grub-reboot arch-installer && reboot'
-alias mountwin 'sudo mkdir -p /run/media/methu/Windows && sudo ntfs-3g /dev/nvme0n1p3 /run/media/methu/Windows'
+function mountwin
+    set -l dev (lsblk -rno NAME,FSTYPE | awk '$2 == "ntfs" { print "/dev/" $1; exit }')
+    if test -z "$dev"
+        echo "No NTFS partition found."
+        return 1
+    end
+    sudo mkdir -p /run/media/$USER/Windows
+    sudo ntfs-3g $dev /run/media/$USER/Windows
+end
 alias enable_warp-svc 'sudo systemctl unmask warp-svc && sudo systemctl start warp-svc'
 alias disable_warp-svc 'sudo systemctl stop warp-svc && sudo systemctl mask warp-svc'
 alias cpu-cool 'sudo cpupower frequency-set -u 800MHz'
@@ -522,11 +576,10 @@ if status is-interactive
     end
 end
 EOF
-    end
-end
+}
 
-add_aliases "/root/.config/fish/config.fish"
-add_aliases "$USER_HOME/.config/fish/config.fish"
+write_fish_config /root/.config/fish/config.fish
+write_fish_config "$USER_HOME/.config/fish/config.fish"
 chown -R "$REAL_USER:" "$USER_HOME/.config/fish"
 
 #################################################
@@ -574,7 +627,10 @@ fi
 #################################################
 # MACTAHOE GTK THEME SETUP
 #################################################
-echo "=== Installing MacTahoe GTK Theme & Dependencies ==="
+echo "=== Installing MacTahoe GTK Theme build dependencies ==="
+# NOTE: this installs the tooling the theme's own installer needs, not the
+# theme. Install the theme itself from its release, then select it in
+# GNOME Tweaks - the shell part also needs the "User Themes" extension below.
 
 # Installer deps (sassc, glib-compile-resources, xmllint) + optional asset tools.
 # gnome-shell-extensions provides the "User Themes" extension, which is required
@@ -628,8 +684,22 @@ fi
 #################################################
 
 echo "=== Cleaning temporary files ==="
-pacman -Sc --noconfirm || true
+# Keep the installed version plus one previous of every package instead of
+# wiping the cache, so a bad update can be reverted offline with
+#   pacman -U /var/cache/pacman/pkg/<package>-<old-version>-x86_64.pkg.tar.zst
+paccache -rk2 || true
 flatpak uninstall --unused -y || true
+
+#################################################
+# GNOME POWER MODES + SSD TRIM
+#################################################
+
+echo "=== Enabling GNOME power profiles and SSD trim ==="
+
+pacman -S --needed --noconfirm power-profiles-daemon
+
+systemctl enable --now power-profiles-daemon.service
+systemctl enable --now fstrim.timer
 
 #################################################
 # FINAL SYSTEM UPDATE

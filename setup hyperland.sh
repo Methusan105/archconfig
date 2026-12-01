@@ -112,8 +112,12 @@ pacman -Syu --overwrite "*" --needed --noconfirm \
 
 echo "=== Configuring MethuRepo ==="
 
-sed -i '/^[[:space:]]*\[methurepos\][[:space:]]*$/,/^[[:space:]]*Server[[:space:]]*=/d' \
-    /etc/pacman.conf
+awk '
+    /^\[methurepos\]/ { inblock = 1; next }
+    inblock && /^\[/ { inblock = 0 }
+    !inblock
+' /etc/pacman.conf > /etc/pacman.conf.new
+mv /etc/pacman.conf.new /etc/pacman.conf
 
 if ! grep -q '^\[methurepos\]' /etc/pacman.conf; then
     cat >> /etc/pacman.conf <<'EOF'
@@ -131,7 +135,7 @@ pacman -Sy --noconfirm
 echo "=== Installing MethuRepo packages ==="
 
 pacman -S --needed --noconfirm \
-    process-lasso-linux \
+    argus-lasso-bin \
     archconfig-cli \
     ffmpeg-gui-ver-methu \
     github-release-downloader \

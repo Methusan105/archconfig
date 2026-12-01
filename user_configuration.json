@@ -24,12 +24,10 @@
     },
     "mirror_config": {
         "custom_repositories": [],
-        "custom_servers": [
-            {
-                "url": "https://archive.archlinux.org/repos/2026/08/01/$repo/os/$arch"
-            }
-        ],
-        "mirror_regions": {},
+        "custom_servers": [],
+        "mirror_regions": {
+            "Norway": []
+        },
         "optional_repositories": []
     },
     "network_config": {
