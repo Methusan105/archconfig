@@ -74,6 +74,28 @@ Complete the installation and reboot into your new system.
 
 ---
 
+# 📌 Package Snapshot
+
+Arch has no stable branch, so both archinstall configs point at a dated snapshot
+of the official repositories instead:
+
+```
+https://archive.archlinux.org/repos/2026/11/17/$repo/os/$arch
+```
+
+Every package comes from the same day, so nothing is ever half-upgraded, and the
+snapshot is held roughly **two weeks behind** - long enough for a new kernel or
+glibc to show its bugs on other machines first, short enough to keep receiving
+security fixes.
+
+- Bump the pin on purpose: `./bump archive pin.sh` (defaults to 14 days ago),
+  then `sudo pacman -Syu` and rebuild the AUR packages.
+- Never mix a pinned `core` with a live `extra`.
+- `linux-lts` is installed next to `linux-zen` - pick it from GRUB if a new zen
+  release misbehaves.
+
+---
+
 # 🔧 Post-install Setup
 
 After the first boot into Arch Linux, run:
@@ -136,8 +158,10 @@ Installed via **Flatpak**
 
 ```
 .
-├── archconf.sh     # Creates Archinstall configuration
-├── setup.sh        # Post-install setup script
+├── archconf.sh          # Creates Archinstall configuration
+├── setup.sh             # Post-install setup script
+├── setup gnome.sh       # Post-install setup for the GNOME profile
+├── bump archive pin.sh  # Moves the repo snapshot date
 └── README.md
 ```
 
