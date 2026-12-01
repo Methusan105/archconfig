@@ -399,6 +399,17 @@ else
     echo "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE\"" >> /etc/default/grub
 fi
 
+# linux-zen is the kernel to boot. 10_linux reverse-sorts kernel names, so zen
+# already wins today, but adding any kernel that sorts after it (linux-xanmod,
+# linux-tkg) would silently take over the default entry. GRUB_TOP_LEVEL pins it:
+# 10_linux moves that image to the top of the menu, so GRUB_DEFAULT=0 is zen.
+# linux-lts stays installed and selectable as the fallback.
+if grep -q '^GRUB_TOP_LEVEL=' /etc/default/grub; then
+    sed -i 's|^GRUB_TOP_LEVEL=.*|GRUB_TOP_LEVEL="/boot/vmlinuz-linux-zen"|' /etc/default/grub
+else
+    echo 'GRUB_TOP_LEVEL="/boot/vmlinuz-linux-zen"' >> /etc/default/grub
+fi
+
 echo "=== Installing GRUB + os-prober ==="
 pacman -S --needed --noconfirm grub os-prober
 
