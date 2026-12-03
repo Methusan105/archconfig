@@ -108,6 +108,54 @@ The setup script will automatically configure your system.
 
 ---
 
+# 🎮 Stream Game Installer
+
+A small C++ pair that turns a game folder into split tar parts plus a manifest,
+and installs it again without ever writing the archive to disk: the download is
+piped straight into `tar`.
+
+```bash
+cd stream-game-installer
+makepkg -si
+```
+
+Pack a game:
+
+```bash
+pack_game ~/Games/SomeGame ~/Games/packed 2000
+```
+
+That writes `game_data.tar.0000` … plus `game_installer.json` into
+`~/Games/packed`. Host the folder anywhere (a GitHub release works: point the
+installer at the release tag URL) and install with:
+
+```bash
+stream_install https://github.com/OWNER/REPO/releases/tag/TAG ~/Games/SomeGame
+```
+
+`stream_install` also accepts a manifest URL or a local `game_installer.json`,
+and a relative part list is resolved next to the manifest, so a packed folder
+can be installed offline from disk.
+
+Both tools are also reachable through `game_installer_launcher`, which is what
+the desktop entry starts.
+
+Notes:
+
+- The default 2 GiB parts only need about 150 MiB of RAM in flight (a 32 MiB
+  socket buffer, a 1 MiB pipe and the ring buffer between them).
+- A part that fails before any bytes reach `tar` is retried with backoff; one
+  that fails mid-stream is fatal, because a partially consumed tar stream cannot
+  be resumed.
+- The exit status of `tar` is checked, so a truncated or corrupt archive is
+  reported as a failed install instead of a silent partial extraction.
+- The speed numbers come from the archive bytes received, not from the final
+  unpacked size.
+- Sources are checksummed in `PKGBUILD`; run `updpkgsums` after editing any of
+  them.
+
+---
+
 # ✨ What Gets Installed
 
 ## System
@@ -162,6 +210,11 @@ Installed via **Flatpak**
 ├── setup.sh             # Post-install setup script
 ├── setup gnome.sh       # Post-install setup for the GNOME profile
 ├── bump archive pin.sh  # Moves the repo snapshot date
+├── stream-game-installer/
+│   ├── PKGBUILD          # Builds the packer and the stream installer
+│   ├── pack_game.cpp     # Packs a game folder into split tar parts + manifest
+│   ├── stream_install.cpp# Streams the parts back through tar
+│   └── game_installer_launcher, stream-installer.desktop, LICENSE
 └── README.md
 ```
 
