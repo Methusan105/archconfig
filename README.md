@@ -133,6 +133,18 @@ installer at the release tag URL) and install with:
 stream_install https://github.com/OWNER/REPO/releases/tag/TAG ~/Games/SomeGame
 ```
 
+Releases in a **private** repository need a token, because GitHub serves
+private assets only through its API:
+
+```bash
+export GH_TOKEN=...   # or GITHUB_TOKEN; a token with repo read access
+stream_install https://github.com/OWNER/REPO/releases/tag/TAG ~/Games/SomeGame
+```
+
+The token is only ever attached to requests for `api.github.com`; the signed
+storage URL the API redirects to never sees it. Without a token the installer
+uses the public download URLs, which work for public releases only.
+
 `stream_install` also accepts a manifest URL or a local `game_installer.json`,
 and a relative part list is resolved next to the manifest, so a packed folder
 can be installed offline from disk.
@@ -149,6 +161,11 @@ Notes:
   be resumed.
 - The exit status of `tar` is checked, so a truncated or corrupt archive is
   reported as a failed install instead of a silent partial extraction.
+- A release is resolved through the GitHub API when a token is present: the
+  tag becomes a release lookup, and each asset is fetched by its numeric ID
+  with `Accept: application/octet-stream`. A browser URL like
+  `/releases/download/TAG/asset` returns 404 for private repositories even
+  with a bearer token, so the API is the only path that works for them.
 - The speed numbers come from the archive bytes received, not from the final
   unpacked size.
 - Sources are checksummed in `PKGBUILD`; run `updpkgsums` after editing any of
