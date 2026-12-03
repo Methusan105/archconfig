@@ -181,6 +181,29 @@ Notes:
   reports success. Packs made before 5.3.0 carry no link list, so a resumed old
   pack can keep such a placeholder.
 
+### Windows
+
+`GameInstaller.ps1` is the same tool for Windows, driven by the `tar.exe` that
+ships with Windows 10 1803+ -- no compiler, no runtime to install.
+
+```powershell
+.\GameInstaller.ps1                       # menu: pack, install, speedtest
+.\GameInstaller.ps1 -Mode install -InputSource "https://github.com/OWNER/REPO/releases/tag/TAG"
+.\GameInstaller.ps1 -Mode pack -GameDir "C:\Games\MyGame" -OutputDir ".\packed" -PartSizeMb 2000
+```
+
+It writes and reads the same v3 manifest as the Linux tool, so parts packed on
+either platform install on the other. The same three behaviours carry over:
+no archive ever touches disk, a dropped connection resumes mid-part with
+`Range`, and a killed run checkpoints the last tar header it saw in
+`.stream-install.state` so a rerun resumes at a member boundary rather than
+starting over.
+
+Private repositories need `$env:GH_TOKEN` (or `GITHUB_TOKEN`); the token is only
+ever sent to `api.github.com`. Creating symlinks on Windows needs Developer Mode
+or an elevated shell -- when that is unavailable the installer warns per link
+instead of failing the whole install.
+
 ---
 
 # ✨ What Gets Installed
