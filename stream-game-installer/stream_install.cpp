@@ -31,7 +31,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.2.0";
+constexpr const char* kVersion = "5.2.1";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -148,16 +148,26 @@ void base_curl_options(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "stream-game-installer/" + std::string(kVersion));
+    // curl_easy_setopt is variadic: a std::string passed here crosses "..." as an
+    // object, not a char*, so libcurl read one garbage byte as the user agent.
+    static const std::string user_agent = std::string("stream-game-installer/") + kVersion;
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
-    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, open_socket);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, static_cast<long>(kChunkSize));
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
     curl_easy_setopt(curl, CURLOPT_PIPEWAIT, 1L);
+}
+
+// A token must never leave https; everything else keeps plain http so local and
+// LAN mirrors work.
+void apply_protocols(CURL* curl, bool authenticated) {
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, authenticated ? "https" : "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, authenticated ? "https" : "http,https");
 }
 
 bool stream_local_file(const fs::path& path, StreamContext& ctx) {
@@ -260,6 +270,7 @@ long fetch_text(CURL* curl, const Request& request, std::string& out) {
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
+    apply_protocols(curl, request.headers != nullptr);
 
     const CURLcode result = curl_easy_perform(curl);
     long status = 0;
