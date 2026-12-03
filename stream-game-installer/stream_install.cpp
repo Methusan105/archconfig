@@ -28,6 +28,8 @@
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
+#include "ui.hpp"
+
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
@@ -39,6 +41,15 @@ constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
 constexpr int kSocketBufferSize = 32 * 1024 * 1024;
 constexpr int kMaxPartRetries = 5;
+
+void on_interrupt(int) {
+    const char message[] =
+        "\n  interrupted \xe2\x80\x94 rerun the same command to resume from the last "
+        "checkpoint\n";
+    const ssize_t ignored = write(STDERR_FILENO, message, sizeof message - 1);
+    (void)ignored;
+    _exit(130);
+}
 
 [[noreturn]] void fail(const std::string& message) {
     std::cerr << "\nError: " << message << std::endl;
@@ -505,6 +516,9 @@ bool restore_symlinks(const json& manifest, const fs::path& target, std::string&
 
 int main(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, on_interrupt);
+
+    const ui::Style style = ui::detect();
 
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
@@ -668,7 +682,10 @@ int main(int argc, char* argv[]) {
         sources.push_back(std::move(source));
     }
 
-    std::cout << "\nStreaming '" << game_title << "' into: " << target_path.string() << std::endl;
+    ui::header(style, game_title,
+               ui::bytes(static_cast<double>(expected_bytes)) + "  ·  " +
+                   std::to_string(sources.size()) + " part" + (sources.size() == 1 ? "" : "s") +
+                   "  ·  " + target_path.string());
 
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) == -1) fail(std::string("pipe2 failed: ") + std::strerror(errno));
@@ -680,10 +697,13 @@ int main(int argc, char* argv[]) {
         close(pipefd[1]);
         dup2(pipefd[0], STDIN_FILENO);
         close(pipefd[0]);
+        // --overwrite, never --skip-old-files: a run killed before its first
+        // checkpoint leaves no state file, and skipping the half-written files
+        // then keeps them truncated while reporting success. Rerunning an
+        // install is meant to repair it.
         execlp("tar", "tar", "-xf", "-", "-b", "512", "--no-same-owner",
-               "--no-same-permissions",
-               resume.valid ? "--overwrite" : "--skip-old-files",
-               "-C", target_path.c_str(), static_cast<char*>(nullptr));
+               "--no-same-permissions", "--overwrite", "-C", target_path.c_str(),
+               static_cast<char*>(nullptr));
         std::perror("cannot run tar");
         _exit(127);
     }
@@ -730,31 +750,49 @@ int main(int argc, char* argv[]) {
         }
     });
 
+    ui::Progress progress(style, game_title);
     std::atomic<bool> tracking {true};
     std::thread progress_tracker([&] {
-        while (tracking.load(std::memory_order_acquire)) {
-            const uint64_t current = downloaded.load(std::memory_order_relaxed);
-            if (expected_bytes > 0 && current > 0) {
-                const double percent = std::min(
-                    100.0, static_cast<double>(current) * 100.0 / static_cast<double>(expected_bytes));
-                const double current_gb = static_cast<double>(current) / (1024.0 * 1024.0 * 1024.0);
-                const double total_gb =
-                    static_cast<double>(expected_bytes) / (1024.0 * 1024.0 * 1024.0);
-                const double elapsed =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time)
-                        .count();
-                const double speed =
-                    elapsed > 0.1 ? (static_cast<double>(current) / (1024.0 * 1024.0)) / elapsed : 0.0;
-                const double remaining =
-                    expected_bytes > current ? static_cast<double>(expected_bytes - current) : 0.0;
-                const int eta = speed > 0.0 ? static_cast<int>((remaining / (1024.0 * 1024.0)) / speed) : 0;
+        const auto tick = std::chrono::milliseconds(200);
+        auto previous_time = std::chrono::steady_clock::now();
+        uint64_t previous_bytes = downloaded.load(std::memory_order_relaxed);
+        double smoothed = 0.0;
+        auto last_print = previous_time;
 
-                std::fprintf(stderr, "\r[Streaming %5.1f%%] %.2f GB / %.2f GB | %6.1f MB/s | ETA %02dm%02ds  ",
-                             percent, current_gb, total_gb, speed, eta / 60, eta % 60);
-                std::fflush(stderr);
+        while (tracking.load(std::memory_order_acquire) &&
+               !download_complete.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(tick);
+
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t current = downloaded.load(std::memory_order_relaxed);
+            const double seconds = std::chrono::duration<double>(now - previous_time).count();
+            if (seconds > 0.0) {
+                const double instant = static_cast<double>(current - previous_bytes) / seconds;
+                smoothed = (smoothed <= 0.0) ? instant : smoothed * 0.7 + instant * 0.3;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            previous_bytes = current;
+            previous_time = now;
+
+            if (expected_bytes == 0 || current == 0) continue;
+            if (!style.live &&
+                std::chrono::duration<double>(now - last_print).count() < 10.0) {
+                continue;
+            }
+            last_print = now;
+
+            const double fraction =
+                std::min(1.0, static_cast<double>(current) / static_cast<double>(expected_bytes));
+            const double remaining = expected_bytes > current
+                                         ? static_cast<double>(expected_bytes - current)
+                                         : 0.0;
+            const std::string eta = smoothed > 0.0 ? ui::duration(remaining / smoothed) : "--";
+
+            progress.render(fraction,
+                            ui::bytes(static_cast<double>(current)) + " / " +
+                                ui::bytes(static_cast<double>(expected_bytes)),
+                            ui::rate(smoothed) + "  ·  ETA " + eta);
         }
+        progress.finish_line();
     });
 
     TarScanner scanner;
@@ -878,7 +916,19 @@ int main(int argc, char* argv[]) {
     if (!restore_symlinks(manifest, target_path, error)) fail(error);
 
     clear_resume(target_path);
-    std::cout << "\n[SUCCESS] Installed '" << game_title << "' into " << target_path.string()
-              << std::endl;
+    const double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+    const uint64_t member_count = manifest.contains("structure") && manifest["structure"].is_array()
+                                      ? manifest["structure"].size()
+                                      : 0;
+    const std::string rate = elapsed > 0.0
+                                 ? ui::rate(static_cast<double>(expected_bytes) / elapsed)
+                                 : std::string("--");
+
+    ui::summary(style,
+                "Installed " + std::to_string(member_count) + " files" + "  ·  " +
+                    ui::bytes(static_cast<double>(expected_bytes)) + "  in  " +
+                    ui::duration(elapsed) + "  (" + rate + ")",
+                target_path.string());
     return 0;
 }

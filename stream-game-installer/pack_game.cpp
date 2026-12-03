@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -7,11 +9,14 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/wait.h>
 
 #include <nlohmann/json.hpp>
+
+#include "ui.hpp"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -59,6 +64,45 @@ std::string utc_timestamp() {
     std::strftime(buffer, sizeof buffer, "%Y-%m-%dT%H:%M:%SZ", &utc);
     return buffer;
 }
+
+class Spinner {
+public:
+    Spinner(const ui::Style& style, std::string label)
+        : style_(style), label_(std::move(label)) {}
+
+    void start() {
+        running_.store(true, std::memory_order_release);
+        thread_ = std::thread([this] {
+            const char* unicode_frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9",
+                                            "\xe2\xa0\xb8", "\xe2\xa0\xbc", "\xe2\xa0\xb4",
+                                            "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87",
+                                            "\xe2\xa0\x8f"};
+            const char* ascii_frames[] = {"|", "/", "-", "\\"};
+            size_t frame = 0;
+            while (running_.load(std::memory_order_acquire)) {
+                const char* glyph = style_.unicode ? unicode_frames[frame % 10] : ascii_frames[frame % 4];
+                std::fprintf(stderr, "\r\033[2K  %s %s  ", ui::accent(style_, glyph).c_str(),
+                             label_.c_str());
+                std::fflush(stderr);
+                ++frame;
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            }
+            std::fprintf(stderr, "\r\033[2K");
+            std::fflush(stderr);
+        });
+    }
+
+    void stop() {
+        running_.store(false, std::memory_order_release);
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    ui::Style style_;
+    std::string label_;
+    std::atomic<bool> running_ {false};
+    std::thread thread_;
+};
 
 std::string prompt(const std::string& question) {
     std::cout << question << std::flush;
@@ -182,8 +226,10 @@ int main(int argc, char* argv[]) {
         json symlinks = json::array();
         const json structure = build_structure(game_path, total_bytes, symlinks);
 
-        std::cout << "\nPacking '" << game_title << "' (" << total_bytes << " bytes, "
-                  << structure.size() << " files) into " << part_size << " parts\n";
+        const ui::Style style = ui::detect();
+        ui::header(style, "pack_game",
+                   game_title + "  \xc2\xb7  " + ui::bytes(static_cast<double>(total_bytes)) +
+                       "  \xc2\xb7  " + std::to_string(structure.size()) + " files");
 
         remove_stale_parts(out_path);
 
@@ -192,7 +238,11 @@ int main(int argc, char* argv[]) {
             "tar -cf - -b 512 --numeric-owner -C " + shell_quote(game_path.string()) +
             " . | split -d -a 4 -b " + part_size + " - " + shell_quote(prefix.string());
 
-        if (run_command(command) != 0) fail("tar/split failed, no usable archive was produced");
+        Spinner spinner(style, "archiving in " + part_size + " parts");
+        spinner.start();
+        const int archiving = run_command(command);
+        spinner.stop();
+        if (archiving != 0) fail("tar/split failed, no usable archive was produced");
 
         uint64_t archive_bytes = 0;
         const json archive_parts = collect_parts(out_path, archive_bytes);
@@ -215,9 +265,10 @@ int main(int argc, char* argv[]) {
         manifest_out << manifest.dump(2) << std::endl;
         manifest_out.close();
 
-        std::cout << "\nPacking completed successfully.\n"
-                  << "Parts:    " << archive_parts.size() << " (" << archive_bytes << " bytes)\n"
-                  << "Manifest: " << manifest_path.string() << "\n";
+        ui::summary(style,
+                    "Packed into " + std::to_string(archive_parts.size()) + " parts  \xc2\xb7  " +
+                        ui::bytes(static_cast<double>(archive_bytes)),
+                    manifest_path.string());
         return 0;
     } catch (const std::exception& error) {
         fail(error.what());
