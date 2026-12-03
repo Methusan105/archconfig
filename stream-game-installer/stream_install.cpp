@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -31,7 +33,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.2.1";
+constexpr const char* kVersion = "5.3.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -96,10 +98,94 @@ private:
     alignas(64) std::atomic<size_t> tail_ {0};
 };
 
+constexpr const char* kStateFileName = ".stream-install.state";
+constexpr uint64_t kCheckpointSlack = 2 * 1024 * 1024;
+constexpr uint64_t kTarBlock = 512;
+
+
+// A tar member header identifies itself: ustar magic plus a checksum over the
+// block with the checksum field read as spaces. That is what makes member
+// offsets in the manifest unnecessary for resuming.
+bool is_tar_header(const char* block) {
+    if (std::memcmp(block + 257, "ustar", 5) != 0) return false;
+
+    uint64_t stored = 0;
+    bool digits = false;
+    for (int i = 148; i < 156; ++i) {
+        const char c = block[i];
+        if (c == '\0' || c == ' ') break;
+        if (c < '0' || c > '7') return false;
+        digits = true;
+        stored = stored * 8 + static_cast<uint64_t>(c - '0');
+    }
+    if (!digits) return false;
+
+    uint64_t sum = 0;
+    for (int i = 0; i < 512; ++i) {
+        sum += (i >= 148 && i < 156) ? ' ' : static_cast<unsigned char>(block[i]);
+    }
+    return sum == stored;
+}
+
+// Watches the bytes on their way to tar and remembers where the last member
+// started. Checkpoints are written from that, so a resume always lands on a
+// real member boundary and never has to guess or scan.
+class TarScanner {
+public:
+    void reset(uint64_t offset_in_part) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        position_ = offset_in_part - offset_in_part % kTarBlock;
+        block_start_ = position_;
+        filled_ = 0;
+        have_ = false;
+        last_header_ = 0;
+    }
+
+    void feed(const char* data, size_t size) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        while (size > 0) {
+            const size_t take = std::min(size, kTarBlock - filled_);
+            std::memcpy(block_.data() + filled_, data, take);
+            filled_ += take;
+            data += take;
+            size -= take;
+            position_ += take;
+            if (filled_ == kTarBlock) {
+                if (is_tar_header(block_.data())) {
+                    last_header_ = block_start_;
+                    have_ = true;
+                }
+                block_start_ += kTarBlock;
+                filled_ = 0;
+            }
+        }
+    }
+
+    bool have() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return have_;
+    }
+
+    uint64_t last_header() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return last_header_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::array<char, kTarBlock> block_ {};
+    size_t filled_ = 0;
+    uint64_t position_ = 0;
+    uint64_t block_start_ = 0;
+    uint64_t last_header_ = 0;
+    bool have_ = false;
+};
+
 struct StreamContext {
     RingBuffer* ring;
     std::atomic<uint64_t>* downloaded;
     std::atomic<bool>* abort;
+    TarScanner* scanner;
 };
 
 bool push_bytes(StreamContext& ctx, const char* data, size_t size) {
@@ -116,6 +202,7 @@ bool push_bytes(StreamContext& ctx, const char* data, size_t size) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         }
+        if (ctx.scanner != nullptr) ctx.scanner->feed(data + done, piece);
         done += piece;
     }
     ctx.downloaded->fetch_add(size, std::memory_order_relaxed);
@@ -231,6 +318,7 @@ bool parse_github_release_url(const std::string& url, std::string& repo, std::st
 
 struct PartSource {
     std::string url;
+    uint64_t size = 0;  // 0 when the manifest does not say
     bool api_asset = false;
 };
 
@@ -316,6 +404,103 @@ std::map<std::string, GitHubAsset> fetch_release_assets(CURL* curl, const std::s
     return assets;
 }
 
+struct ResumePoint {
+    bool valid = false;
+    int part = 0;
+    uint64_t offset = 0;
+};
+
+fs::path state_file(const fs::path& target) { return target / kStateFileName; }
+
+ResumePoint load_resume(const fs::path& target, const std::string& game_title) {
+    ResumePoint point;
+    std::ifstream in(state_file(target));
+    if (!in) return point;
+
+    std::string header;
+    std::getline(in, header);
+    if (header != "stream-install 2") return point;
+
+    std::map<std::string, std::string> fields;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t space = line.find(' ');
+        if (space == std::string::npos) continue;
+        fields[line.substr(0, space)] = line.substr(space + 1);
+    }
+
+    if (fields["game"] != game_title) return point;
+    try {
+        point.part = std::stoi(fields["part"]);
+        point.offset = std::stoull(fields["offset"]);
+        point.valid = point.part >= 0;
+    } catch (const std::exception&) {
+        point.valid = false;
+    }
+    return point;
+}
+
+void save_resume(const fs::path& target, const std::string& game_title, int part,
+                 uint64_t offset) {
+    const fs::path path = state_file(target);
+    const fs::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << "stream-install 2\n"
+            << "game " << game_title << "\n"
+            << "part " << part << "\n"
+            << "offset " << offset << "\n";
+    }
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    if (ec) fs::remove(tmp, ec);
+}
+
+void clear_resume(const fs::path& target) {
+    std::error_code ec;
+    fs::remove(state_file(target), ec);
+}
+
+
+// tar defers symlink creation and leaves a zero-byte mode-0000 placeholder when it
+// is killed, and a resumed run starts past that member, so the placeholder would
+// survive. The manifest records links for exactly this: put them back by hand.
+bool restore_symlinks(const json& manifest, const fs::path& target, std::string& error) {
+    const auto listed = manifest.find("symlinks");
+    if (listed == manifest.end() || !listed->is_array()) return true;
+
+    size_t repaired = 0;
+    for (const auto& link : *listed) {
+        const std::string relative = link.value("relative_path", std::string());
+        const std::string wanted = link.value("target", std::string());
+        if (relative.empty()) continue;
+
+        const fs::path path = target / relative;
+        std::error_code ec;
+        const fs::file_status status = fs::symlink_status(path, ec);
+        if (fs::is_symlink(status) && fs::read_symlink(path, ec) == wanted) continue;
+
+        fs::remove_all(path, ec);
+        fs::create_directories(path.parent_path(), ec);
+        fs::create_symlink(wanted, path, ec);
+        if (ec) {
+            ec.clear();
+            fs::create_directory_symlink(wanted, path, ec);
+        }
+        if (ec) {
+            error = "cannot restore symlink " + relative + ": " + ec.message();
+            return false;
+        }
+        ++repaired;
+    }
+    if (repaired > 0) {
+        std::cout << "  restored " << repaired << " symlink" << (repaired == 1 ? "" : "s")
+                  << std::endl;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -331,7 +516,9 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: stream_install [SOURCE] [INSTALL_DIR]\n"
-                      << "SOURCE is a GitHub release URL, a manifest URL, or a local game_installer.json.\n\n"
+                      << "SOURCE is a GitHub release URL, a manifest URL, or a local game_installer.json.\n"
+                      << "An interrupted run leaves .stream-install.state in the target; rerunning the\n"
+                      << "same command resumes at the last member boundary instead of starting over.\n\n"
                       << "Private repositories need a token in GH_TOKEN or GITHUB_TOKEN; the token is\n"
                       << "only ever sent to api.github.com.\n";
             return 0;
@@ -452,6 +639,12 @@ int main(int argc, char* argv[]) {
     const fs::path target_path = fs::absolute(expand_tilde(install_dir)).lexically_normal();
     fs::create_directories(target_path);
 
+    ResumePoint resume = load_resume(target_path, game_title);
+    if (resume.valid) {
+        std::cout << "Resuming: part " << resume.part << " from byte " << resume.offset
+                  << std::endl;
+    }
+
     const std::vector<std::string> parts = manifest_parts(manifest);
     std::vector<PartSource> sources;
     sources.reserve(parts.size());
@@ -488,8 +681,9 @@ int main(int argc, char* argv[]) {
         dup2(pipefd[0], STDIN_FILENO);
         close(pipefd[0]);
         execlp("tar", "tar", "-xf", "-", "-b", "512", "--no-same-owner",
-               "--no-same-permissions", "--skip-old-files", "-C", target_path.c_str(),
-               static_cast<char*>(nullptr));
+               "--no-same-permissions",
+               resume.valid ? "--overwrite" : "--skip-old-files",
+               "-C", target_path.c_str(), static_cast<char*>(nullptr));
         std::perror("cannot run tar");
         _exit(127);
     }
@@ -498,6 +692,8 @@ int main(int argc, char* argv[]) {
     const int pipe_write_fd = pipefd[1];
 
     auto ring = std::make_unique<RingBuffer>();
+    std::atomic<uint64_t> delivered {0};
+    std::atomic<int> current_part {0};
     std::atomic<uint64_t> downloaded {0};
     std::atomic<bool> download_complete {false};
     std::atomic<bool> abort {false};
@@ -524,6 +720,7 @@ int main(int argc, char* argv[]) {
                     abort.store(true, std::memory_order_release);
                     return;
                 }
+                delivered.fetch_add(chunk.size, std::memory_order_relaxed);
             }
             if (download_complete.load(std::memory_order_acquire)) {
                 if (!drained) return;
@@ -560,11 +757,42 @@ int main(int argc, char* argv[]) {
         }
     });
 
-    StreamContext ctx {ring.get(), &downloaded, &abort};
+    TarScanner scanner;
+    StreamContext ctx {ring.get(), &downloaded, &abort, &scanner};
     std::string error;
 
-    for (const PartSource& source : sources) {
+    // Checkpoint what tar has certainly consumed, not what has been downloaded:
+    // bytes still in the ring or the pipe are not on disk yet, so the recorded
+    // offset is deliberately behind and the resumed stream re-syncs forward.
+    std::atomic<bool> checkpointing {true};
+    std::thread checkpointer([&] {
+        while (checkpointing.load(std::memory_order_acquire)) {
+            if (scanner.have()) {
+                save_resume(target_path, game_title,
+                            current_part.load(std::memory_order_relaxed), scanner.last_header());
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    });
+
+    for (size_t index = 0; index < sources.size(); ++index) {
         if (abort.load(std::memory_order_acquire)) break;
+
+        const PartSource& source = sources[index];
+        if (resume.valid && static_cast<int>(index) < resume.part) continue;
+
+        current_part.store(static_cast<int>(index), std::memory_order_relaxed);
+        delivered.store(0, std::memory_order_relaxed);
+
+        uint64_t start_offset = 0;
+        if (resume.valid && static_cast<int>(index) == resume.part) {
+            start_offset = resume.offset;
+            std::cout << "  part " << index << ": resuming at member boundary " << start_offset
+                      << std::endl;
+        }
+
+        scanner.reset(start_offset);
+        if (resume.valid && static_cast<int>(index) == resume.part) resume.valid = false;
 
         if (!is_url(source.url)) {
             const fs::path local_path = source.url;
@@ -583,10 +811,13 @@ int main(int argc, char* argv[]) {
 
             const Request request =
                 github_request(source.url, source.api_asset ? token : "", source.api_asset);
+            const std::string range = std::to_string(start_offset) + "-";
             curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
             curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+            curl_easy_setopt(curl, CURLOPT_RANGE, start_offset > 0 ? range.c_str() : nullptr);
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_ring);
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+            apply_protocols(curl, request.headers != nullptr);
 
             const CURLcode result = curl_easy_perform(curl);
             long status = 0;
@@ -602,7 +833,7 @@ int main(int argc, char* argv[]) {
             }
             if (downloaded.load(std::memory_order_relaxed) != before) {
                 error = source.url + " failed mid-stream (" + curl_easy_strerror(result) +
-                        "), the stream cannot be resumed";
+                        "); rerun the same command to resume from the last checkpoint";
                 break;
             }
             if (attempt == kMaxPartRetries) {
@@ -623,6 +854,9 @@ int main(int argc, char* argv[]) {
     download_complete.store(true, std::memory_order_release);
     pipe_writer.join();
 
+    checkpointing.store(false, std::memory_order_release);
+    checkpointer.join();
+
     tracking.store(false, std::memory_order_release);
     progress_tracker.join();
     if (expected_bytes > 0) std::fprintf(stderr, "\n");
@@ -641,6 +875,9 @@ int main(int argc, char* argv[]) {
              ", the extraction is incomplete");
     }
 
+    if (!restore_symlinks(manifest, target_path, error)) fail(error);
+
+    clear_resume(target_path);
     std::cout << "\n[SUCCESS] Installed '" << game_title << "' into " << target_path.string()
               << std::endl;
     return 0;

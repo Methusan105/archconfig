@@ -170,6 +170,16 @@ Notes:
   unpacked size.
 - Sources are checksummed in `PKGBUILD`; run `updpkgsums` after editing any of
   them.
+- An interrupted run leaves `.stream-install.state` in the target directory.
+  Rerunning the same command resumes there instead of starting over: the state
+  only ever points at a tar member boundary, which is why the client has to
+  watch the stream for headers rather than trust a byte count. At most the one
+  member that was in flight is downloaded again.
+- tar defers symlink creation and leaves a zero-byte `----------` placeholder if
+  it is killed, and a resume starts past that member, so the manifest records
+  links and the installer restores any that are wrong or missing before it
+  reports success. Packs made before 5.3.0 carry no link list, so a resumed old
+  pack can keep such a placeholder.
 
 ---
 

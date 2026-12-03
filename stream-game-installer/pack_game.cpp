@@ -18,7 +18,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.1.0";
+constexpr const char* kVersion = "5.3.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -67,16 +67,35 @@ std::string prompt(const std::string& question) {
     return answer;
 }
 
-json build_structure(const fs::path& game_path, uint64_t& total_bytes) {
+// fs::relative() weakly canonicalises, so it resolves symlinks: a link at save/link
+// came out as bin/hl3, and anything reached through a linked directory got the
+// wrong name. lexically_relative() is purely textual, which is what we want here.
+std::string relative_to(const fs::path& path, const fs::path& base) {
+    return path.lexically_relative(base).generic_string();
+}
+
+json build_structure(const fs::path& game_path, uint64_t& total_bytes, json& symlinks) {
     std::vector<json> entries;
     for (const auto& entry : fs::recursive_directory_iterator(
              game_path, fs::directory_options::skip_permission_denied)) {
         std::error_code ec;
+        if (entry.is_symlink(ec)) {
+            // directory_entry::is_regular_file follows symlinks, so a link to a file
+            // used to be recorded as that file (with the target's size) while tar
+            // stored a link. Record the link itself instead.
+            const fs::path target = fs::read_symlink(entry.path(), ec);
+            if (ec) continue;
+            symlinks.push_back({
+                {"relative_path", relative_to(entry.path(), game_path)},
+                {"target", target.string()},
+            });
+            continue;
+        }
         if (!entry.is_regular_file(ec)) continue;
         const uint64_t size = entry.file_size(ec);
         if (ec) continue;
         entries.push_back({
-            {"relative_path", fs::relative(entry.path(), game_path).generic_string()},
+            {"relative_path", relative_to(entry.path(), game_path)},
             {"size_bytes", size},
         });
         total_bytes += size;
@@ -160,7 +179,8 @@ int main(int argc, char* argv[]) {
         const std::string part_size = std::to_string(part_size_mb) + "m";
 
         uint64_t total_bytes = 0;
-        const json structure = build_structure(game_path, total_bytes);
+        json symlinks = json::array();
+        const json structure = build_structure(game_path, total_bytes, symlinks);
 
         std::cout << "\nPacking '" << game_title << "' (" << total_bytes << " bytes, "
                   << structure.size() << " files) into " << part_size << " parts\n";
@@ -186,6 +206,7 @@ int main(int argc, char* argv[]) {
             {"archive_bytes", archive_bytes},
             {"archive_parts", archive_parts},
             {"structure", structure},
+            {"symlinks", symlinks},
         };
 
         const fs::path manifest_path = out_path / "game_installer.json";
