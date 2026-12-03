@@ -17,10 +17,10 @@ source=('pack_game.cpp'
         'stream-installer.desktop'
         'LICENSE')
 
-sha256sums=('747daf8b6a83cbcb2ff85ce32122bbf820207eacaaf073ebbccc0c076f52bd81'
-            '362a5dcf18ee97655ce913ffe411cfb2007876fb39a8fb749b274c8089dabb96'
-            '75b4e14810fec560601ebdb1da62bcd59343465bd9751769f214e7b30934e1a4'
-            'e0287bd2e7873fbcbe8fef160e878f30902f0c44ea13dc55c7ea5664310cab6a'
+sha256sums=('e57a2445f10f7a29218354cc3191bd77462b8acde29367ff5ae2c3dbf755779a'
+            '0f1010b3ed845115220d5fc7eeff78f92e3f1ea8e9b0eab897e30c81f0192da9'
+            'c460638b96f8edc65b0bb935c78ab9a9b41a624d83233912c46343321bd16389'
+            'e9ba3d3833b7d19d6ab22c9730d0bf176c0cda0d7cccb4335658ba65729de6ff'
             '7c1da4b2fa68065b2602987f94c6ddf742a81b56f47456d9bf6368228ff90d41'
             '31352c710ce288f48e18e5ab221bf44cc3ce59c8cd349eb61a57fce70ff563fc')
 

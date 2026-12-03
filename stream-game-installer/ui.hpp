@@ -13,6 +13,7 @@ struct Style {
     bool color = false;
     bool unicode = false;
     bool live = false;
+    bool escapes = false;
 };
 
 inline bool is_utf8_locale() {
@@ -32,8 +33,9 @@ inline Style detect() {
 
     Style style;
     style.live = isatty(STDERR_FILENO) != 0;
-    style.color = style.live && !dumb && !no_color;
-    style.unicode = is_utf8_locale();
+    style.escapes = style.live && !dumb;
+    style.color = style.escapes && !no_color;
+    style.unicode = style.escapes && is_utf8_locale();
     return style;
 }
 
@@ -91,6 +93,9 @@ inline size_t cols(const std::string& text) {
     }
     return width;
 }
+
+inline std::string dot(const Style& style) { return style.unicode ? "\xc2\xb7" : "-"; }
+inline std::string arrow(const Style& style) { return style.unicode ? "\xe2\x86\x92" : "->"; }
 
 inline std::string bytes(double value) {
     const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
@@ -155,19 +160,19 @@ public:
         std::string line = "  " + accent(style_, bar) + "  " + tail;
         if (static_cast<int>(line.size()) > columns + 40) line = clip(line, columns + 40);
 
-        if (style_.live) std::fprintf(stderr, "\r\033[2K%s", line.c_str());
+        if (style_.escapes) std::fprintf(stderr, "\r\033[2K%s", line.c_str());
         else std::fprintf(stderr, "  %s\n", line.c_str());
         std::fflush(stderr);
     }
 
     void note(const std::string& text) {
-        if (style_.live) std::fprintf(stderr, "\r\033[2K");
+        if (style_.escapes) std::fprintf(stderr, "\r\033[2K");
         std::fprintf(stderr, "  %s %s\n", dim(style_, "·").c_str(), text.c_str());
         std::fflush(stderr);
     }
 
     void finish_line() {
-        if (style_.live) std::fprintf(stderr, "\r\033[2K");
+        if (style_.escapes) std::fprintf(stderr, "\r\033[2K");
         std::fflush(stderr);
     }
 
@@ -211,7 +216,7 @@ inline void header(const Style& style, const std::string& title, const std::stri
 inline void summary(const Style& style, const std::string& headline, const std::string& path) {
     const std::string mark = style.unicode ? "✔" : "*";
     std::fprintf(stderr, "\n  %s %s\n", ok(style, mark).c_str(), headline.c_str());
-    std::fprintf(stderr, "  %s %s\n\n", dim(style, "→").c_str(), path.c_str());
+    std::fprintf(stderr, "  %s %s\n\n", dim(style, arrow(style)).c_str(), path.c_str());
     std::fflush(stderr);
 }
 

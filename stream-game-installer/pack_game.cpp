@@ -23,7 +23,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.3.0";
+constexpr const char* kVersion = "5.4.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -71,6 +71,7 @@ public:
         : style_(style), label_(std::move(label)) {}
 
     void start() {
+        if (!style_.escapes) return;
         running_.store(true, std::memory_order_release);
         thread_ = std::thread([this] {
             const char* unicode_frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9",
@@ -228,8 +229,9 @@ int main(int argc, char* argv[]) {
 
         const ui::Style style = ui::detect();
         ui::header(style, "pack_game",
-                   game_title + "  \xc2\xb7  " + ui::bytes(static_cast<double>(total_bytes)) +
-                       "  \xc2\xb7  " + std::to_string(structure.size()) + " files");
+                   game_title + "  " + ui::dot(style) + "  " +
+                       ui::bytes(static_cast<double>(total_bytes)) + "  " + ui::dot(style) + "  " +
+                       std::to_string(structure.size()) + " files");
 
         remove_stale_parts(out_path);
 
@@ -266,8 +268,8 @@ int main(int argc, char* argv[]) {
         manifest_out.close();
 
         ui::summary(style,
-                    "Packed into " + std::to_string(archive_parts.size()) + " parts  \xc2\xb7  " +
-                        ui::bytes(static_cast<double>(archive_bytes)),
+                    "Packed into " + std::to_string(archive_parts.size()) + " parts  " +
+                        ui::dot(style) + "  " + ui::bytes(static_cast<double>(archive_bytes)),
                     manifest_path.string());
         return 0;
     } catch (const std::exception& error) {

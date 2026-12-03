@@ -29,17 +29,26 @@ pause() {
   read -rp "  ${dim}Press Enter to close${reset} " _
 }
 
+interior=42
+
 rule() {
   local out=""
-  while (( ${#out} < 42 )); do out+="$h"; done
+  while (( ${#out} < interior )); do out+="$h"; done
   printf '%s' "$out"
 }
 
+row() {
+  local plain="$1" tint="${2:-}"
+  local pad=$(( interior - 2 - ${#plain} ))
+  (( pad < 0 )) && pad=0
+  printf '  %s  %s%s%s%*s%s\n' "$v" "$tint" "$plain" "${tint:+$reset}" "$pad" "" "$v"
+}
+
 banner() {
-  printf '  %s%s%s%s\n' "$tl" "$(rule)" "$tr" ""
-  printf '  %s  %sStream Game Installer%s%*s%s\n' "$v" "$bold" "$reset" 17 "" "$v"
-  printf '  %s  %sstreaming tar, no archive on disk%s%s\n' "$v" "$dim" "$reset" "$v"
-  printf '  %s%s%s%s\n\n' "$bl" "$(rule)" "$br" ""
+  printf '  %s%s%s\n' "$tl" "$(rule)" "$tr"
+  row "Stream Game Installer" "$bold"
+  row "streaming tar, no archive on disk" "$dim"
+  printf '  %s%s%s\n\n' "$bl" "$(rule)" "$br"
 }
 
 run_tool() {

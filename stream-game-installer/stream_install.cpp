@@ -35,7 +35,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.3.0";
+constexpr const char* kVersion = "5.4.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -44,7 +44,7 @@ constexpr int kMaxPartRetries = 5;
 
 void on_interrupt(int) {
     const char message[] =
-        "\n  interrupted \xe2\x80\x94 rerun the same command to resume from the last "
+        "\n  interrupted - rerun the same command to resume from the last "
         "checkpoint\n";
     const ssize_t ignored = write(STDERR_FILENO, message, sizeof message - 1);
     (void)ignored;
@@ -683,9 +683,9 @@ int main(int argc, char* argv[]) {
     }
 
     ui::header(style, game_title,
-               ui::bytes(static_cast<double>(expected_bytes)) + "  ·  " +
+               ui::bytes(static_cast<double>(expected_bytes)) + "  " + ui::dot(style) + "  " +
                    std::to_string(sources.size()) + " part" + (sources.size() == 1 ? "" : "s") +
-                   "  ·  " + target_path.string());
+                   "  " + ui::dot(style) + "  " + target_path.string());
 
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) == -1) fail(std::string("pipe2 failed: ") + std::strerror(errno));
@@ -790,7 +790,7 @@ int main(int argc, char* argv[]) {
             progress.render(fraction,
                             ui::bytes(static_cast<double>(current)) + " / " +
                                 ui::bytes(static_cast<double>(expected_bytes)),
-                            ui::rate(smoothed) + "  ·  ETA " + eta);
+                            ui::rate(smoothed) + "  " + ui::dot(style) + "  ETA " + eta);
         }
         progress.finish_line();
     });
@@ -926,8 +926,8 @@ int main(int argc, char* argv[]) {
                                  : std::string("--");
 
     ui::summary(style,
-                "Installed " + std::to_string(member_count) + " files" + "  ·  " +
-                    ui::bytes(static_cast<double>(expected_bytes)) + "  in  " +
+                "Installed " + std::to_string(member_count) + " files  " + ui::dot(style) +
+                    "  " + ui::bytes(static_cast<double>(expected_bytes)) + "  in  " +
                     ui::duration(elapsed) + "  (" + rate + ")",
                 target_path.string());
     return 0;
