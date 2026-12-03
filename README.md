@@ -133,6 +133,18 @@ installer at the release tag URL) and install with:
 stream_install https://github.com/OWNER/REPO/releases/tag/TAG ~/Games/SomeGame
 ```
 
+Releases in a **private** repository need a token, because GitHub serves
+private assets only through its API:
+
+```bash
+export GH_TOKEN=...   # or GITHUB_TOKEN; a token with repo read access
+stream_install https://github.com/OWNER/REPO/releases/tag/TAG ~/Games/SomeGame
+```
+
+The token is only ever attached to requests for `api.github.com`; the signed
+storage URL the API redirects to never sees it. Without a token the installer
+uses the public download URLs, which work for public releases only.
+
 `stream_install` also accepts a manifest URL or a local `game_installer.json`,
 and a relative part list is resolved next to the manifest, so a packed folder
 can be installed offline from disk.
@@ -149,10 +161,48 @@ Notes:
   be resumed.
 - The exit status of `tar` is checked, so a truncated or corrupt archive is
   reported as a failed install instead of a silent partial extraction.
+- A release is resolved through the GitHub API when a token is present: the
+  tag becomes a release lookup, and each asset is fetched by its numeric ID
+  with `Accept: application/octet-stream`. A browser URL like
+  `/releases/download/TAG/asset` returns 404 for private repositories even
+  with a bearer token, so the API is the only path that works for them.
 - The speed numbers come from the archive bytes received, not from the final
   unpacked size.
 - Sources are checksummed in `PKGBUILD`; run `updpkgsums` after editing any of
   them.
+- An interrupted run leaves `.stream-install.state` in the target directory.
+  Rerunning the same command resumes there instead of starting over: the state
+  only ever points at a tar member boundary, which is why the client has to
+  watch the stream for headers rather than trust a byte count. At most the one
+  member that was in flight is downloaded again.
+- tar defers symlink creation and leaves a zero-byte `----------` placeholder if
+  it is killed, and a resume starts past that member, so the manifest records
+  links and the installer restores any that are wrong or missing before it
+  reports success. Packs made before 5.3.0 carry no link list, so a resumed old
+  pack can keep such a placeholder.
+
+### Windows
+
+`GameInstaller.ps1` is the same tool for Windows, driven by the `tar.exe` that
+ships with Windows 10 1803+ -- no compiler, no runtime to install.
+
+```powershell
+.\GameInstaller.ps1                       # menu: pack, install, speedtest
+.\GameInstaller.ps1 -Mode install -InputSource "https://github.com/OWNER/REPO/releases/tag/TAG"
+.\GameInstaller.ps1 -Mode pack -GameDir "C:\Games\MyGame" -OutputDir ".\packed" -PartSizeMb 2000
+```
+
+It writes and reads the same v3 manifest as the Linux tool, so parts packed on
+either platform install on the other. The same three behaviours carry over:
+no archive ever touches disk, a dropped connection resumes mid-part with
+`Range`, and a killed run checkpoints the last tar header it saw in
+`.stream-install.state` so a rerun resumes at a member boundary rather than
+starting over.
+
+Private repositories need `$env:GH_TOKEN` (or `GITHUB_TOKEN`); the token is only
+ever sent to `api.github.com`. Creating symlinks on Windows needs Developer Mode
+or an elevated shell -- when that is unavailable the installer warns per link
+instead of failing the whole install.
 
 ---
 

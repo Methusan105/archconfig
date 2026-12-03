@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -7,18 +9,21 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/wait.h>
 
 #include <nlohmann/json.hpp>
 
+#include "ui.hpp"
+
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.1.0";
+constexpr const char* kVersion = "5.4.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -60,6 +65,46 @@ std::string utc_timestamp() {
     return buffer;
 }
 
+class Spinner {
+public:
+    Spinner(const ui::Style& style, std::string label)
+        : style_(style), label_(std::move(label)) {}
+
+    void start() {
+        if (!style_.escapes) return;
+        running_.store(true, std::memory_order_release);
+        thread_ = std::thread([this] {
+            const char* unicode_frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9",
+                                            "\xe2\xa0\xb8", "\xe2\xa0\xbc", "\xe2\xa0\xb4",
+                                            "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87",
+                                            "\xe2\xa0\x8f"};
+            const char* ascii_frames[] = {"|", "/", "-", "\\"};
+            size_t frame = 0;
+            while (running_.load(std::memory_order_acquire)) {
+                const char* glyph = style_.unicode ? unicode_frames[frame % 10] : ascii_frames[frame % 4];
+                std::fprintf(stderr, "\r\033[2K  %s %s  ", ui::accent(style_, glyph).c_str(),
+                             label_.c_str());
+                std::fflush(stderr);
+                ++frame;
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            }
+            std::fprintf(stderr, "\r\033[2K");
+            std::fflush(stderr);
+        });
+    }
+
+    void stop() {
+        running_.store(false, std::memory_order_release);
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    ui::Style style_;
+    std::string label_;
+    std::atomic<bool> running_ {false};
+    std::thread thread_;
+};
+
 std::string prompt(const std::string& question) {
     std::cout << question << std::flush;
     std::string answer;
@@ -67,16 +112,35 @@ std::string prompt(const std::string& question) {
     return answer;
 }
 
-json build_structure(const fs::path& game_path, uint64_t& total_bytes) {
+// fs::relative() weakly canonicalises, so it resolves symlinks: a link at save/link
+// came out as bin/hl3, and anything reached through a linked directory got the
+// wrong name. lexically_relative() is purely textual, which is what we want here.
+std::string relative_to(const fs::path& path, const fs::path& base) {
+    return path.lexically_relative(base).generic_string();
+}
+
+json build_structure(const fs::path& game_path, uint64_t& total_bytes, json& symlinks) {
     std::vector<json> entries;
     for (const auto& entry : fs::recursive_directory_iterator(
              game_path, fs::directory_options::skip_permission_denied)) {
         std::error_code ec;
+        if (entry.is_symlink(ec)) {
+            // directory_entry::is_regular_file follows symlinks, so a link to a file
+            // used to be recorded as that file (with the target's size) while tar
+            // stored a link. Record the link itself instead.
+            const fs::path target = fs::read_symlink(entry.path(), ec);
+            if (ec) continue;
+            symlinks.push_back({
+                {"relative_path", relative_to(entry.path(), game_path)},
+                {"target", target.string()},
+            });
+            continue;
+        }
         if (!entry.is_regular_file(ec)) continue;
         const uint64_t size = entry.file_size(ec);
         if (ec) continue;
         entries.push_back({
-            {"relative_path", fs::relative(entry.path(), game_path).generic_string()},
+            {"relative_path", relative_to(entry.path(), game_path)},
             {"size_bytes", size},
         });
         total_bytes += size;
@@ -160,10 +224,14 @@ int main(int argc, char* argv[]) {
         const std::string part_size = std::to_string(part_size_mb) + "m";
 
         uint64_t total_bytes = 0;
-        const json structure = build_structure(game_path, total_bytes);
+        json symlinks = json::array();
+        const json structure = build_structure(game_path, total_bytes, symlinks);
 
-        std::cout << "\nPacking '" << game_title << "' (" << total_bytes << " bytes, "
-                  << structure.size() << " files) into " << part_size << " parts\n";
+        const ui::Style style = ui::detect();
+        ui::header(style, "pack_game",
+                   game_title + "  " + ui::dot(style) + "  " +
+                       ui::bytes(static_cast<double>(total_bytes)) + "  " + ui::dot(style) + "  " +
+                       std::to_string(structure.size()) + " files");
 
         remove_stale_parts(out_path);
 
@@ -172,7 +240,11 @@ int main(int argc, char* argv[]) {
             "tar -cf - -b 512 --numeric-owner -C " + shell_quote(game_path.string()) +
             " . | split -d -a 4 -b " + part_size + " - " + shell_quote(prefix.string());
 
-        if (run_command(command) != 0) fail("tar/split failed, no usable archive was produced");
+        Spinner spinner(style, "archiving in " + part_size + " parts");
+        spinner.start();
+        const int archiving = run_command(command);
+        spinner.stop();
+        if (archiving != 0) fail("tar/split failed, no usable archive was produced");
 
         uint64_t archive_bytes = 0;
         const json archive_parts = collect_parts(out_path, archive_bytes);
@@ -186,6 +258,7 @@ int main(int argc, char* argv[]) {
             {"archive_bytes", archive_bytes},
             {"archive_parts", archive_parts},
             {"structure", structure},
+            {"symlinks", symlinks},
         };
 
         const fs::path manifest_path = out_path / "game_installer.json";
@@ -194,9 +267,10 @@ int main(int argc, char* argv[]) {
         manifest_out << manifest.dump(2) << std::endl;
         manifest_out.close();
 
-        std::cout << "\nPacking completed successfully.\n"
-                  << "Parts:    " << archive_parts.size() << " (" << archive_bytes << " bytes)\n"
-                  << "Manifest: " << manifest_path.string() << "\n";
+        ui::summary(style,
+                    "Packed into " + std::to_string(archive_parts.size()) + " parts  " +
+                        ui::dot(style) + "  " + ui::bytes(static_cast<double>(archive_bytes)),
+                    manifest_path.string());
         return 0;
     } catch (const std::exception& error) {
         fail(error.what());

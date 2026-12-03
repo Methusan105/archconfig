@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -9,6 +10,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -25,16 +28,28 @@
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
+#include "ui.hpp"
+
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.1.0";
+constexpr const char* kVersion = "5.4.0";
+constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
 constexpr int kSocketBufferSize = 32 * 1024 * 1024;
 constexpr int kMaxPartRetries = 5;
+
+void on_interrupt(int) {
+    const char message[] =
+        "\n  interrupted - rerun the same command to resume from the last "
+        "checkpoint\n";
+    const ssize_t ignored = write(STDERR_FILENO, message, sizeof message - 1);
+    (void)ignored;
+    _exit(130);
+}
 
 [[noreturn]] void fail(const std::string& message) {
     std::cerr << "\nError: " << message << std::endl;
@@ -51,6 +66,14 @@ std::string expand_tilde(const std::string& path) {
 
 bool is_url(const std::string& source) {
     return source.rfind("http://", 0) == 0 || source.rfind("https://", 0) == 0;
+}
+
+std::string github_token() {
+    for (const char* name : {"GH_TOKEN", "GITHUB_TOKEN"}) {
+        const char* value = std::getenv(name);
+        if (value != nullptr && *value != '\0') return value;
+    }
+    return "";
 }
 
 struct Chunk {
@@ -86,10 +109,94 @@ private:
     alignas(64) std::atomic<size_t> tail_ {0};
 };
 
+constexpr const char* kStateFileName = ".stream-install.state";
+constexpr uint64_t kCheckpointSlack = 2 * 1024 * 1024;
+constexpr uint64_t kTarBlock = 512;
+
+
+// A tar member header identifies itself: ustar magic plus a checksum over the
+// block with the checksum field read as spaces. That is what makes member
+// offsets in the manifest unnecessary for resuming.
+bool is_tar_header(const char* block) {
+    if (std::memcmp(block + 257, "ustar", 5) != 0) return false;
+
+    uint64_t stored = 0;
+    bool digits = false;
+    for (int i = 148; i < 156; ++i) {
+        const char c = block[i];
+        if (c == '\0' || c == ' ') break;
+        if (c < '0' || c > '7') return false;
+        digits = true;
+        stored = stored * 8 + static_cast<uint64_t>(c - '0');
+    }
+    if (!digits) return false;
+
+    uint64_t sum = 0;
+    for (int i = 0; i < 512; ++i) {
+        sum += (i >= 148 && i < 156) ? ' ' : static_cast<unsigned char>(block[i]);
+    }
+    return sum == stored;
+}
+
+// Watches the bytes on their way to tar and remembers where the last member
+// started. Checkpoints are written from that, so a resume always lands on a
+// real member boundary and never has to guess or scan.
+class TarScanner {
+public:
+    void reset(uint64_t offset_in_part) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        position_ = offset_in_part - offset_in_part % kTarBlock;
+        block_start_ = position_;
+        filled_ = 0;
+        have_ = false;
+        last_header_ = 0;
+    }
+
+    void feed(const char* data, size_t size) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        while (size > 0) {
+            const size_t take = std::min(size, kTarBlock - filled_);
+            std::memcpy(block_.data() + filled_, data, take);
+            filled_ += take;
+            data += take;
+            size -= take;
+            position_ += take;
+            if (filled_ == kTarBlock) {
+                if (is_tar_header(block_.data())) {
+                    last_header_ = block_start_;
+                    have_ = true;
+                }
+                block_start_ += kTarBlock;
+                filled_ = 0;
+            }
+        }
+    }
+
+    bool have() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return have_;
+    }
+
+    uint64_t last_header() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return last_header_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::array<char, kTarBlock> block_ {};
+    size_t filled_ = 0;
+    uint64_t position_ = 0;
+    uint64_t block_start_ = 0;
+    uint64_t last_header_ = 0;
+    bool have_ = false;
+};
+
 struct StreamContext {
     RingBuffer* ring;
     std::atomic<uint64_t>* downloaded;
     std::atomic<bool>* abort;
+    TarScanner* scanner;
 };
 
 bool push_bytes(StreamContext& ctx, const char* data, size_t size) {
@@ -106,6 +213,7 @@ bool push_bytes(StreamContext& ctx, const char* data, size_t size) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         }
+        if (ctx.scanner != nullptr) ctx.scanner->feed(data + done, piece);
         done += piece;
     }
     ctx.downloaded->fetch_add(size, std::memory_order_relaxed);
@@ -134,16 +242,30 @@ size_t write_to_string(void* contents, size_t size, size_t nmemb, void* userp) {
     return size * nmemb;
 }
 
-void apply_curl_options(CURL* curl) {
+void base_curl_options(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "stream-game-installer/"  + std::string(kVersion));
+    // curl_easy_setopt is variadic: a std::string passed here crosses "..." as an
+    // object, not a char*, so libcurl read one garbage byte as the user agent.
+    static const std::string user_agent = std::string("stream-game-installer/") + kVersion;
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, open_socket);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, static_cast<long>(kChunkSize));
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
+    curl_easy_setopt(curl, CURLOPT_PIPEWAIT, 1L);
+}
+
+// A token must never leave https; everything else keeps plain http so local and
+// LAN mirrors work.
+void apply_protocols(CURL* curl, bool authenticated) {
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, authenticated ? "https" : "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, authenticated ? "https" : "http,https");
 }
 
 bool stream_local_file(const fs::path& path, StreamContext& ctx) {
@@ -177,30 +299,254 @@ std::vector<std::string> manifest_parts(const json& manifest) {
     return parts;
 }
 
+// Splits https://github.com/<owner>/<repo>/releases/(tag|download)/<tag>[/...]
+bool parse_github_release_url(const std::string& url, std::string& repo, std::string& tag) {
+    const std::string prefix = "https://github.com/";
+    if (url.rfind(prefix, 0) != 0) return false;
+
+    const std::string rest = url.substr(prefix.size());
+    const size_t releases = rest.find("/releases/");
+    if (releases == std::string::npos) return false;
+    repo = rest.substr(0, releases);
+
+    const size_t owner_slash = repo.find('/');
+    if (owner_slash == std::string::npos || owner_slash == 0 || owner_slash + 1 >= repo.size()) {
+        return false;
+    }
+
+    std::string tail = rest.substr(releases + std::strlen("/releases/"));
+    const char* labels[] = {"tag/", "download/"};
+    for (const char* label : labels) {
+        const std::string marker = label;
+        if (tail.rfind(marker, 0) != 0) continue;
+        tail = tail.substr(marker.size());
+        const size_t end = tail.find('/');
+        tag = (end == std::string::npos) ? tail : tail.substr(0, end);
+        return !tag.empty();
+    }
+    return false;
+}
+
+struct PartSource {
+    std::string url;
+    uint64_t size = 0;  // 0 when the manifest does not say
+    bool api_asset = false;
+};
+
+struct GitHubAsset {
+    std::string api_url;
+    uint64_t size = 0;
+};
+
+struct Request {
+    std::string url;
+    curl_slist* headers = nullptr;
+    bool authenticated = false;
+
+    ~Request() {
+        if (headers != nullptr) curl_slist_free_all(headers);
+    }
+};
+
+Request github_request(const std::string& url, const std::string& token, bool asset) {
+    Request request;
+    request.url = url;
+    request.authenticated = !token.empty();
+    if (request.authenticated) {
+        const std::string auth = "Authorization: Bearer " + token;
+        request.headers = curl_slist_append(request.headers, auth.c_str());
+        request.headers = curl_slist_append(request.headers,
+                                            asset ? "Accept: application/octet-stream"
+                                                  : "Accept: application/vnd.github+json");
+        request.headers = curl_slist_append(request.headers, "X-GitHub-Api-Version: 2022-11-28");
+    }
+    return request;
+}
+
+long fetch_text(CURL* curl, const Request& request, std::string& out) {
+    out.clear();
+    curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
+    apply_protocols(curl, request.headers != nullptr);
+
+    const CURLcode result = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    return result == CURLE_OK ? status : -static_cast<long>(result);
+}
+
+// Returns the release's assets by name, or an empty map with the status in `status`.
+std::map<std::string, GitHubAsset> fetch_release_assets(CURL* curl, const std::string& repo,
+                                                       const std::string& tag,
+                                                       const std::string& token, long& status) {
+    std::map<std::string, GitHubAsset> assets;
+    const std::string url = std::string(kApiBase) + "/repos/" + repo + "/releases/tags/" + tag;
+
+    std::string body;
+    status = fetch_text(curl, github_request(url, token, false), body);
+    if (status != 200) return assets;
+
+    json release;
+    try {
+        release = json::parse(body);
+    } catch (const json::exception&) {
+        status = -1;
+        return assets;
+    }
+
+    const auto listed = release.find("assets");
+    if (listed == release.end() || !listed->is_array()) {
+        status = -1;
+        return assets;
+    }
+
+    for (const auto& asset : *listed) {
+        const std::string name = asset.value("name", std::string());
+        const uint64_t id = asset.value("id", uint64_t {0});
+        if (name.empty() || id == 0) continue;
+        assets[name] = GitHubAsset {
+            std::string(kApiBase) + "/repos/" + repo + "/releases/assets/" +
+                std::to_string(id),
+            asset.value("size", uint64_t {0}),
+        };
+    }
+    return assets;
+}
+
+struct ResumePoint {
+    bool valid = false;
+    int part = 0;
+    uint64_t offset = 0;
+};
+
+fs::path state_file(const fs::path& target) { return target / kStateFileName; }
+
+ResumePoint load_resume(const fs::path& target, const std::string& game_title) {
+    ResumePoint point;
+    std::ifstream in(state_file(target));
+    if (!in) return point;
+
+    std::string header;
+    std::getline(in, header);
+    if (header != "stream-install 2") return point;
+
+    std::map<std::string, std::string> fields;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t space = line.find(' ');
+        if (space == std::string::npos) continue;
+        fields[line.substr(0, space)] = line.substr(space + 1);
+    }
+
+    if (fields["game"] != game_title) return point;
+    try {
+        point.part = std::stoi(fields["part"]);
+        point.offset = std::stoull(fields["offset"]);
+        point.valid = point.part >= 0;
+    } catch (const std::exception&) {
+        point.valid = false;
+    }
+    return point;
+}
+
+void save_resume(const fs::path& target, const std::string& game_title, int part,
+                 uint64_t offset) {
+    const fs::path path = state_file(target);
+    const fs::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << "stream-install 2\n"
+            << "game " << game_title << "\n"
+            << "part " << part << "\n"
+            << "offset " << offset << "\n";
+    }
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    if (ec) fs::remove(tmp, ec);
+}
+
+void clear_resume(const fs::path& target) {
+    std::error_code ec;
+    fs::remove(state_file(target), ec);
+}
+
+
+// tar defers symlink creation and leaves a zero-byte mode-0000 placeholder when it
+// is killed, and a resumed run starts past that member, so the placeholder would
+// survive. The manifest records links for exactly this: put them back by hand.
+bool restore_symlinks(const json& manifest, const fs::path& target, std::string& error) {
+    const auto listed = manifest.find("symlinks");
+    if (listed == manifest.end() || !listed->is_array()) return true;
+
+    size_t repaired = 0;
+    for (const auto& link : *listed) {
+        const std::string relative = link.value("relative_path", std::string());
+        const std::string wanted = link.value("target", std::string());
+        if (relative.empty()) continue;
+
+        const fs::path path = target / relative;
+        std::error_code ec;
+        const fs::file_status status = fs::symlink_status(path, ec);
+        if (fs::is_symlink(status) && fs::read_symlink(path, ec) == wanted) continue;
+
+        fs::remove_all(path, ec);
+        fs::create_directories(path.parent_path(), ec);
+        fs::create_symlink(wanted, path, ec);
+        if (ec) {
+            ec.clear();
+            fs::create_directory_symlink(wanted, path, ec);
+        }
+        if (ec) {
+            error = "cannot restore symlink " + relative + ": " + ec.message();
+            return false;
+        }
+        ++repaired;
+    }
+    if (repaired > 0) {
+        std::cout << "  restored " << repaired << " symlink" << (repaired == 1 ? "" : "s")
+                  << std::endl;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, on_interrupt);
 
-    const std::string first_arg = (argc >= 2) ? argv[1] : "";
-    if (first_arg == "--version") {
-        std::cout << "stream_install " << kVersion << std::endl;
-        return 0;
-    }
-    if (first_arg == "--help" || first_arg == "-h") {
-        std::cout << "Usage: stream_install [SOURCE] [INSTALL_DIR]\n"
-                  << "SOURCE is a GitHub release URL, a manifest URL, or a local game_installer.json.\n";
-        return 0;
+    const ui::Style style = ui::detect();
+
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+
+    for (const std::string& arg : args) {
+        if (arg == "--version") {
+            std::cout << "stream_install " << kVersion << std::endl;
+            return 0;
+        }
+        if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: stream_install [SOURCE] [INSTALL_DIR]\n"
+                      << "SOURCE is a GitHub release URL, a manifest URL, or a local game_installer.json.\n"
+                      << "An interrupted run leaves .stream-install.state in the target; rerunning the\n"
+                      << "same command resumes at the last member boundary instead of starting over.\n\n"
+                      << "Private repositories need a token in GH_TOKEN or GITHUB_TOKEN; the token is\n"
+                      << "only ever sent to api.github.com.\n";
+            return 0;
+        }
     }
 
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) fail("curl initialisation failed");
 
     CURL* curl = curl_easy_init();
     if (curl == nullptr) fail("curl initialisation failed");
-    apply_curl_options(curl);
+    base_curl_options(curl);
 
-    std::string input_source = first_arg;
-    std::string install_dir = (argc >= 3) ? argv[2] : "";
+    std::string input_source = args.empty() ? "" : args.front();
+    std::string install_dir = args.size() >= 2 ? args[1] : "";
 
     if (input_source.empty()) {
         std::cout << "Enter GitHub Release URL, manifest URL, or local JSON path: " << std::flush;
@@ -208,35 +554,79 @@ int main(int argc, char* argv[]) {
     }
     if (input_source.empty()) fail("no source given");
 
+    const std::string token = github_token();
+
     std::string base_url;
     fs::path base_dir;
-    std::string manifest_text;
+    std::string manifest_url;
+    bool manifest_is_api_asset = false;
+    std::map<std::string, GitHubAsset> api_assets;
+    std::string github_repo;
+    std::string github_tag;
 
     if (is_url(input_source)) {
-        std::string source = input_source;
-        const size_t tag_pos = source.find("/releases/tag/");
-        if (tag_pos != std::string::npos) {
-            source.replace(tag_pos, std::strlen("/releases/tag/"), "/releases/download/");
-            if (source.back() != '/') source += '/';
-            source += "game_installer.json";
+        const bool is_release_url = parse_github_release_url(input_source, github_repo, github_tag);
+
+        if (is_release_url && !token.empty()) {
+            long status = 0;
+            api_assets = fetch_release_assets(curl, github_repo, github_tag, token, status);
+            if (status != 200) {
+                std::cerr << "Warning: GitHub API lookup for " << github_repo << " " << github_tag
+                          << " returned " << status
+                          << "; falling back to public download URLs." << std::endl;
+                api_assets.clear();
+            }
         }
 
-        const size_t last_slash = source.find_last_of('/');
-        if (last_slash == std::string::npos) fail("cannot derive a base URL from " + source);
-        base_url = source.substr(0, last_slash + 1);
+        if (!api_assets.empty()) {
+            const auto manifest_asset = api_assets.find("game_installer.json");
+            if (manifest_asset == api_assets.end()) {
+                fail("release " + github_repo + " " + github_tag +
+                     " has no game_installer.json asset");
+            }
+            manifest_url = manifest_asset->second.api_url;
+            manifest_is_api_asset = true;
+        } else {
+            std::string source = input_source;
+            const size_t tag_pos = source.find("/releases/tag/");
+            if (tag_pos != std::string::npos) {
+                source.replace(tag_pos, std::strlen("/releases/tag/"), "/releases/download/");
+                if (source.back() != '/') source += '/';
+                source += "game_installer.json";
+            }
+            manifest_url = source;
 
-        std::cout << "Fetching manifest from: " << source << std::endl;
-        curl_easy_setopt(curl, CURLOPT_URL, source.c_str());
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &manifest_text);
-
-        if (curl_easy_perform(curl) != CURLE_OK) fail("failed to fetch " + source);
+            const size_t last_slash = source.find_last_of('/');
+            if (last_slash == std::string::npos) fail("cannot derive a base URL from " + source);
+            base_url = source.substr(0, last_slash + 1);
+        }
     } else {
         const fs::path manifest_path = fs::absolute(expand_tilde(input_source));
-        std::ifstream in(manifest_path);
-        if (!in) fail("cannot read " + manifest_path.string());
-        manifest_text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         base_dir = manifest_path.parent_path();
+        manifest_url = manifest_path.string();
+    }
+
+    std::string manifest_text;
+    if (is_url(manifest_url)) {
+        std::cout << "Fetching manifest from: " << manifest_url << std::endl;
+        const long status =
+            fetch_text(curl, github_request(manifest_url, manifest_is_api_asset ? token : "",
+                                            manifest_is_api_asset),
+                       manifest_text);
+        if (status != 200) {
+            std::string reason = "failed to fetch " + manifest_url + " (status " +
+                                 std::to_string(status) + ")";
+            if (status == 404 && manifest_url.rfind("https://github.com/", 0) == 0) {
+                reason += token.empty()
+                              ? "; private repositories need GH_TOKEN or GITHUB_TOKEN set"
+                              : "; the token may lack access to this repository";
+            }
+            fail(reason);
+        }
+    } else {
+        std::ifstream in(manifest_url);
+        if (!in) fail("cannot read " + manifest_url);
+        manifest_text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
 
     json manifest;
@@ -263,7 +653,39 @@ int main(int argc, char* argv[]) {
     const fs::path target_path = fs::absolute(expand_tilde(install_dir)).lexically_normal();
     fs::create_directories(target_path);
 
-    std::cout << "\nStreaming '" << game_title << "' into: " << target_path.string() << std::endl;
+    ResumePoint resume = load_resume(target_path, game_title);
+    if (resume.valid) {
+        std::cout << "Resuming: part " << resume.part << " from byte " << resume.offset
+                  << std::endl;
+    }
+
+    const std::vector<std::string> parts = manifest_parts(manifest);
+    std::vector<PartSource> sources;
+    sources.reserve(parts.size());
+
+    for (const std::string& part : parts) {
+        PartSource source;
+        if (!api_assets.empty()) {
+            const auto asset = api_assets.find(part);
+            if (asset == api_assets.end()) {
+                fail("release " + github_repo + " " + github_tag + " has no asset named " + part);
+            }
+            source.url = asset->second.api_url;
+            source.api_asset = true;
+        } else if (!base_url.empty()) {
+            source.url = is_url(part) ? part : base_url + part;
+        } else if (is_url(part)) {
+            source.url = part;
+        } else {
+            source.url = (base_dir / part).string();
+        }
+        sources.push_back(std::move(source));
+    }
+
+    ui::header(style, game_title,
+               ui::bytes(static_cast<double>(expected_bytes)) + "  " + ui::dot(style) + "  " +
+                   std::to_string(sources.size()) + " part" + (sources.size() == 1 ? "" : "s") +
+                   "  " + ui::dot(style) + "  " + target_path.string());
 
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) == -1) fail(std::string("pipe2 failed: ") + std::strerror(errno));
@@ -275,8 +697,12 @@ int main(int argc, char* argv[]) {
         close(pipefd[1]);
         dup2(pipefd[0], STDIN_FILENO);
         close(pipefd[0]);
+        // --overwrite, never --skip-old-files: a run killed before its first
+        // checkpoint leaves no state file, and skipping the half-written files
+        // then keeps them truncated while reporting success. Rerunning an
+        // install is meant to repair it.
         execlp("tar", "tar", "-xf", "-", "-b", "512", "--no-same-owner",
-               "--no-same-permissions", "--skip-old-files", "-C", target_path.c_str(),
+               "--no-same-permissions", "--overwrite", "-C", target_path.c_str(),
                static_cast<char*>(nullptr));
         std::perror("cannot run tar");
         _exit(127);
@@ -286,6 +712,8 @@ int main(int argc, char* argv[]) {
     const int pipe_write_fd = pipefd[1];
 
     auto ring = std::make_unique<RingBuffer>();
+    std::atomic<uint64_t> delivered {0};
+    std::atomic<int> current_part {0};
     std::atomic<uint64_t> downloaded {0};
     std::atomic<bool> download_complete {false};
     std::atomic<bool> abort {false};
@@ -312,6 +740,7 @@ int main(int argc, char* argv[]) {
                     abort.store(true, std::memory_order_release);
                     return;
                 }
+                delivered.fetch_add(chunk.size, std::memory_order_relaxed);
             }
             if (download_complete.load(std::memory_order_acquire)) {
                 if (!drained) return;
@@ -321,96 +750,150 @@ int main(int argc, char* argv[]) {
         }
     });
 
+    ui::Progress progress(style, game_title);
     std::atomic<bool> tracking {true};
     std::thread progress_tracker([&] {
-        while (tracking.load(std::memory_order_acquire)) {
-            const uint64_t current = downloaded.load(std::memory_order_relaxed);
-            if (expected_bytes > 0 && current > 0) {
-                const double percent = std::min(
-                    100.0, static_cast<double>(current) * 100.0 / static_cast<double>(expected_bytes));
-                const double current_gb = static_cast<double>(current) / (1024.0 * 1024.0 * 1024.0);
-                const double total_gb =
-                    static_cast<double>(expected_bytes) / (1024.0 * 1024.0 * 1024.0);
-                const double elapsed =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time)
-                        .count();
-                const double speed =
-                    elapsed > 0.1 ? (static_cast<double>(current) / (1024.0 * 1024.0)) / elapsed : 0.0;
-                const double remaining =
-                    expected_bytes > current ? static_cast<double>(expected_bytes - current) : 0.0;
-                const int eta = speed > 0.0 ? static_cast<int>((remaining / (1024.0 * 1024.0)) / speed) : 0;
+        const auto tick = std::chrono::milliseconds(200);
+        auto previous_time = std::chrono::steady_clock::now();
+        uint64_t previous_bytes = downloaded.load(std::memory_order_relaxed);
+        double smoothed = 0.0;
+        auto last_print = previous_time;
 
-                std::fprintf(stderr, "\r[Streaming %5.1f%%] %.2f GB / %.2f GB | %6.1f MB/s | ETA %02dm%02ds  ",
-                             percent, current_gb, total_gb, speed, eta / 60, eta % 60);
-                std::fflush(stderr);
+        while (tracking.load(std::memory_order_acquire) &&
+               !download_complete.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(tick);
+
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t current = downloaded.load(std::memory_order_relaxed);
+            const double seconds = std::chrono::duration<double>(now - previous_time).count();
+            if (seconds > 0.0) {
+                const double instant = static_cast<double>(current - previous_bytes) / seconds;
+                smoothed = (smoothed <= 0.0) ? instant : smoothed * 0.7 + instant * 0.3;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            previous_bytes = current;
+            previous_time = now;
+
+            if (expected_bytes == 0 || current == 0) continue;
+            if (!style.live &&
+                std::chrono::duration<double>(now - last_print).count() < 10.0) {
+                continue;
+            }
+            last_print = now;
+
+            const double fraction =
+                std::min(1.0, static_cast<double>(current) / static_cast<double>(expected_bytes));
+            const double remaining = expected_bytes > current
+                                         ? static_cast<double>(expected_bytes - current)
+                                         : 0.0;
+            const std::string eta = smoothed > 0.0 ? ui::duration(remaining / smoothed) : "--";
+
+            progress.render(fraction,
+                            ui::bytes(static_cast<double>(current)) + " / " +
+                                ui::bytes(static_cast<double>(expected_bytes)),
+                            ui::rate(smoothed) + "  " + ui::dot(style) + "  ETA " + eta);
+        }
+        progress.finish_line();
+    });
+
+    TarScanner scanner;
+    StreamContext ctx {ring.get(), &downloaded, &abort, &scanner};
+    std::string error;
+
+    // Checkpoint what tar has certainly consumed, not what has been downloaded:
+    // bytes still in the ring or the pipe are not on disk yet, so the recorded
+    // offset is deliberately behind and the resumed stream re-syncs forward.
+    std::atomic<bool> checkpointing {true};
+    std::thread checkpointer([&] {
+        while (checkpointing.load(std::memory_order_acquire)) {
+            if (scanner.have()) {
+                save_resume(target_path, game_title,
+                            current_part.load(std::memory_order_relaxed), scanner.last_header());
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(2));
         }
     });
 
-    StreamContext ctx {ring.get(), &downloaded, &abort};
-    const std::vector<std::string> parts = manifest_parts(manifest);
-    std::string error;
-
-    for (const std::string& part : parts) {
+    for (size_t index = 0; index < sources.size(); ++index) {
         if (abort.load(std::memory_order_acquire)) break;
 
-        std::string part_src = part;
-        if (!is_url(part_src)) {
-            part_src = base_url.empty() ? (base_dir / part).string() : base_url + part;
+        const PartSource& source = sources[index];
+        if (resume.valid && static_cast<int>(index) < resume.part) continue;
+
+        current_part.store(static_cast<int>(index), std::memory_order_relaxed);
+        delivered.store(0, std::memory_order_relaxed);
+
+        uint64_t start_offset = 0;
+        if (resume.valid && static_cast<int>(index) == resume.part) {
+            start_offset = resume.offset;
+            std::cout << "  part " << index << ": resuming at member boundary " << start_offset
+                      << std::endl;
         }
 
-        if (is_url(part_src)) {
-            bool completed = false;
-            for (int attempt = 1; attempt <= kMaxPartRetries; ++attempt) {
-                const uint64_t before = downloaded.load(std::memory_order_relaxed);
-                curl_easy_setopt(curl, CURLOPT_URL, part_src.c_str());
-                curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, open_socket);
-                curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, static_cast<long>(kChunkSize));
-                curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_ring);
-                curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+        scanner.reset(start_offset);
+        if (resume.valid && static_cast<int>(index) == resume.part) resume.valid = false;
 
-                const CURLcode result = curl_easy_perform(curl);
-                if (result == CURLE_OK) {
-                    completed = true;
-                    break;
-                }
-                if (abort.load(std::memory_order_acquire)) {
-                    error = "extraction stopped early, aborting download";
-                    break;
-                }
-                if (downloaded.load(std::memory_order_relaxed) != before) {
-                    error = "part " + part + " failed mid-stream (" +
-                            curl_easy_strerror(result) + "), the stream cannot be resumed";
-                    break;
-                }
-                if (attempt == kMaxPartRetries) {
-                    error = "part " + part + " failed after " +
-                            std::to_string(kMaxPartRetries) + " attempts (" +
-                            curl_easy_strerror(result) + ")";
-                    break;
-                }
-                const int backoff_ms = std::min(8000, 500 * (1 << (attempt - 1)));
-                std::cerr << "\nRetrying " << part << " in " << backoff_ms << " ms (attempt "
-                          << attempt << "/" << kMaxPartRetries << "): "
-                          << curl_easy_strerror(result) << std::endl;
-                std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
-            }
-            if (!completed && error.empty()) error = "part " + part + " was not downloaded";
-        } else {
-            const fs::path local_path = part_src;
+        if (!is_url(source.url)) {
+            const fs::path local_path = source.url;
             if (!stream_local_file(local_path, ctx)) {
                 error = abort.load(std::memory_order_acquire)
                             ? "extraction stopped early, aborting read"
                             : "cannot read " + local_path.string();
             }
+            if (!error.empty() || abort.load(std::memory_order_acquire)) break;
+            continue;
         }
 
+        bool completed = false;
+        for (int attempt = 1; attempt <= kMaxPartRetries; ++attempt) {
+            const uint64_t before = downloaded.load(std::memory_order_relaxed);
+
+            const Request request =
+                github_request(source.url, source.api_asset ? token : "", source.api_asset);
+            const std::string range = std::to_string(start_offset) + "-";
+            curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+            curl_easy_setopt(curl, CURLOPT_RANGE, start_offset > 0 ? range.c_str() : nullptr);
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_ring);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+            apply_protocols(curl, request.headers != nullptr);
+
+            const CURLcode result = curl_easy_perform(curl);
+            long status = 0;
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+
+            if (result == CURLE_OK) {
+                completed = true;
+                break;
+            }
+            if (abort.load(std::memory_order_acquire)) {
+                error = "extraction stopped early, aborting download";
+                break;
+            }
+            if (downloaded.load(std::memory_order_relaxed) != before) {
+                error = source.url + " failed mid-stream (" + curl_easy_strerror(result) +
+                        "); rerun the same command to resume from the last checkpoint";
+                break;
+            }
+            if (attempt == kMaxPartRetries) {
+                error = source.url + " failed after " + std::to_string(kMaxPartRetries) +
+                        " attempts (" + curl_easy_strerror(result) + ", status " +
+                        std::to_string(status) + ")";
+                break;
+            }
+            const int backoff_ms = std::min(8000, 500 * (1 << (attempt - 1)));
+            std::cerr << "\nRetrying in " << backoff_ms << " ms (attempt " << attempt << "/"
+                      << kMaxPartRetries << "): " << curl_easy_strerror(result) << std::endl;
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+        }
+        if (!completed && error.empty()) error = source.url + " was not downloaded";
         if (!error.empty() || abort.load(std::memory_order_acquire)) break;
     }
 
     download_complete.store(true, std::memory_order_release);
     pipe_writer.join();
+
+    checkpointing.store(false, std::memory_order_release);
+    checkpointer.join();
 
     tracking.store(false, std::memory_order_release);
     progress_tracker.join();
@@ -430,7 +913,22 @@ int main(int argc, char* argv[]) {
              ", the extraction is incomplete");
     }
 
-    std::cout << "\n[SUCCESS] Installed '" << game_title << "' into " << target_path.string()
-              << std::endl;
+    if (!restore_symlinks(manifest, target_path, error)) fail(error);
+
+    clear_resume(target_path);
+    const double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+    const uint64_t member_count = manifest.contains("structure") && manifest["structure"].is_array()
+                                      ? manifest["structure"].size()
+                                      : 0;
+    const std::string rate = elapsed > 0.0
+                                 ? ui::rate(static_cast<double>(expected_bytes) / elapsed)
+                                 : std::string("--");
+
+    ui::summary(style,
+                "Installed " + std::to_string(member_count) + " files  " + ui::dot(style) +
+                    "  " + ui::bytes(static_cast<double>(expected_bytes)) + "  in  " +
+                    ui::duration(elapsed) + "  (" + rate + ")",
+                target_path.string());
     return 0;
 }

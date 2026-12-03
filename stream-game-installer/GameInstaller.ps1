@@ -1,0 +1,1013 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+  All-in-one game installer utility: pack a folder into split tar parts +
+  manifest, direct-stream download+extract with resume, or sample download
+  speed for an accurate ETA. Pure .NET (HttpClient, ConvertFrom-Json) plus
+  Windows' bundled tar.exe (bsdtar, Windows 10 1803+) -- no compiler, no
+  external dependencies, nothing to install.
+
+.PARAMETER Mode
+  "pack", "install", "speedtest", or omit for an interactive menu.
+
+.PARAMETER TarPath
+  The tar binary to drive. Defaults to tar.exe (bsdtar, %WINDIR%\System32).
+  Point it at another bsdtar/GNU tar if yours lives elsewhere.
+
+.EXAMPLE
+  .\GameInstaller.ps1
+  (shows the menu)
+
+.EXAMPLE
+  .\GameInstaller.ps1 -Mode install -InputSource "https://github.com/user/repo/releases/tag/v1"
+
+.EXAMPLE
+  $env:GH_TOKEN = "..."   # only for a private repository
+  .\GameInstaller.ps1 -Mode install -InputSource "https://github.com/user/private/releases/tag/v1"
+
+.EXAMPLE
+  .\GameInstaller.ps1 -Mode pack -GameDir "C:\Games\MyGame" -OutputDir ".\packed" -PartSizeMb 2000
+
+.NOTES
+  Resume design: the byte count written into tar's stdin is tracked, so a
+  connection that drops mid-part re-requests from that exact offset (HTTP
+  Range) and tar keeps seeing one unbroken stream. If a server ignores the
+  Range header and sends a fresh 200 instead of 206, the transfer aborts
+  rather than risk duplicating bytes.
+
+  Because a fresh tar.exe has no memory of a previous stream position, a
+  rerun after the whole script dies can only resume at a member boundary --
+  so the installer watches the bytes as they pass and checkpoints the last
+  tar header it saw, in .stream-install.state inside the target. A rerun
+  reads that, resumes there with Range, and re-extracts at most the one
+  member that was in flight. No archive is cached to disk either way.
+
+  First run: if Windows blocks this ("running scripts is disabled on this
+  system"), either run once:
+    Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
+  or launch with:
+    powershell -ExecutionPolicy Bypass -File GameInstaller.ps1
+#>
+
+param(
+    [ValidateSet("menu", "pack", "install", "speedtest")]
+    [string]$Mode = "menu",
+    [string]$GameDir,
+    [string]$OutputDir,
+    [int]$PartSizeMb = 2000,
+    [string]$InputSource,
+    [string]$InstallDir,
+    [string]$TarPath = "tar.exe"
+)
+
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+try {
+    [System.Net.ServicePointManager]::SecurityProtocol = `
+        [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls13
+} catch { }
+
+Add-Type -AssemblyName System.Net.Http
+
+$script:Version = "5.4.0"
+$script:MaxPartRetries = 8
+$script:ChunkSize = 512KB
+$script:SampleBytes = 8MB
+$script:StateFileName = ".stream-install.state"
+$script:CheckpointSlack = 2MB
+$script:TarBlock = 512
+
+# ------------------------- Presentation -------------------------
+
+function Get-Style {
+    $style = @{
+        Color   = $false
+        Unicode = $false
+        Escapes = $false
+        Width   = 80
+    }
+
+    try {
+        $style.Width = [Console]::WindowWidth
+    } catch { $style.Width = 80 }
+    if ($style.Width -lt 40) { $style.Width = 80 }
+
+    try {
+        $style.Escapes = [bool]$Host.UI.SupportsVirtualTerminal
+    } catch { $style.Escapes = $false }
+
+    $style.Color = $style.Escapes
+    if ($env:NO_COLOR) { $style.Color = $false }
+    if ($env:TERM -eq "dumb") { $style.Color = $false; $style.Escapes = $false }
+
+    $encoding = ""
+    try { $encoding = [Console]::OutputEncoding.WebName } catch { }
+    $style.Unicode = $style.Escapes -and ($encoding -match 'utf-?8')
+    return $style
+}
+
+function Format-Bytes {
+    param([double]$Value)
+    $units = @("B", "KiB", "MiB", "GiB", "TiB")
+    $unit = 0
+    while ($Value -ge 1024 -and $unit -lt 4) { $Value = $Value / 1024; $unit++ }
+    if ($unit -eq 0) { return "{0:F0} {1}" -f $Value, $units[$unit] }
+    return "{0:F2} {1}" -f $Value, $units[$unit]
+}
+
+function Format-Rate {
+    param([double]$BytesPerSecond)
+    return (Format-Bytes $BytesPerSecond) + "/s"
+}
+
+function Format-Time {
+    param([double]$Seconds)
+    if ($Seconds -lt 0 -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) { return "unknown" }
+    $ts = [TimeSpan]::FromSeconds($Seconds)
+    if ($ts.TotalHours -ge 1) {
+        return "{0}h {1:D2}m {2:D2}s" -f [int]$ts.TotalHours, $ts.Minutes, $ts.Seconds
+    }
+    return "{0}m {1:D2}s" -f [int]$ts.TotalMinutes, $ts.Seconds
+}
+
+function Get-Dot {
+    param($Style)
+    if ($Style.Unicode) { return [char]0x00B7 }
+    return "-"
+}
+
+function Get-Arrow {
+    param($Style)
+    if ($Style.Unicode) { return [char]0x2192 }
+    return "->"
+}
+
+function Write-Header {
+    param($Style, [string]$Title, [string]$Details)
+
+    $glyph = "-"; $tl = "+"; $tr = "+"; $bl = "+"; $br = "+"; $v = "|"
+    if ($Style.Unicode) {
+        $glyph = [char]0x2500; $tl = [char]0x256D; $tr = [char]0x256E
+        $bl = [char]0x2570; $br = [char]0x256F; $v = [char]0x2502
+    }
+
+    $box = [math]::Min($Style.Width - 2, 74)
+    if ($box -lt 26) { $box = 26 }
+    $inner = $box - 2
+    $rule = ([string]$glyph) * $inner
+
+    Write-Host ("  {0}{1}{2}" -f $tl, $rule, $tr)
+    foreach ($line in @($Title, $Details)) {
+        if (-not $line) { continue }
+        $shown = $line
+        if ($shown.Length -gt $inner - 1) { $shown = $shown.Substring(0, $inner - 1) }
+        $padding = " " * [math]::Max(0, $inner - $shown.Length - 1)
+        Write-Host ("  {0} {1}{2}{0}" -f $v, $shown, $padding)
+    }
+    Write-Host ("  {0}{1}{2}" -f $bl, $rule, $br)
+    Write-Host ""
+}
+
+function Write-Summary {
+    param($Style, [string]$Headline, [string]$Path)
+
+    $mark = "*"
+    if ($Style.Unicode) { $mark = [char]0x2714 }
+    Write-Host ""
+    Write-Host ("  {0} {1}" -f $mark, $Headline)
+    Write-Host ("  {0} {1}" -f (Get-Arrow $Style), $Path)
+    Write-Host ""
+}
+
+function Show-Progress {
+    param($Style, [uint64]$Current, [uint64]$Total, [double]$Seconds, [double]$Smoothed, [string]$Phase)
+
+    if ($Total -eq 0 -or $Current -eq 0) { return }
+
+    $fraction = [math]::Min(1.0, $Current / $Total)
+    $percent = "{0}%" -f [int]($fraction * 100)
+    $tail = "{0}  {1} / {2}  {3}  ETA {4}" -f `
+        $percent, (Format-Bytes $Current), (Format-Bytes $Total), (Format-Rate $Smoothed),
+        (Format-Time ([math]::Max(0, ($Total - $Current)) / [math]::Max(1, $Smoothed)))
+
+    $barWidth = $Style.Width - 2 - $tail.Length - 3
+    if ($barWidth -lt 6) { $barWidth = 6 }
+    if ($barWidth -gt 44) { $barWidth = 44 }
+
+    $filled = [int]($fraction * $barWidth)
+    $full = "#"; $empty = "-"
+    if ($Style.Unicode) { $full = [string][char]0x2588; $empty = [string][char]0x2591 }
+    $bar = ($full * $filled) + ($empty * ($barWidth - $filled))
+
+    $line = "  {0}  {1}" -f $bar, $tail
+    if ($Style.Escapes) {
+        Write-Host -NoNewline ("`r" + ([char]27) + "[2K" + $line)
+    } else {
+        Write-Host $line
+    }
+}
+
+# ------------------------- Tar member scanning -------------------------
+
+class TarScanner {
+    [long]$Position = 0
+    [long]$BlockStart = 0
+    [long]$LastHeader = 0
+    [int]$Headers = 0
+    [bool]$Have = $false
+    [byte[]]$Block = [byte[]]::new(512)
+    [int]$Filled = 0
+
+    [void] Reset([long]$offset) {
+        $this.Position = $offset - ($offset % 512)
+        $this.BlockStart = $this.Position
+        $this.Filled = 0
+        $this.LastHeader = 0
+        $this.Headers = 0
+        $this.Have = $false
+    }
+
+    [bool] IsHeader([byte[]]$block) {
+        $magic = [System.Text.Encoding]::ASCII.GetString($block, 257, 5)
+        if ($magic -ne "ustar") { return $false }
+
+        $stored = 0L
+        $digits = $false
+        for ($i = 148; $i -lt 156; $i++) {
+            $c = [int]$block[$i]
+            if ($c -eq 0 -or $c -eq 32) { break }
+            if ($c -lt 48 -or $c -gt 55) { return $false }
+            $digits = $true
+            $stored = $stored * 8 + ($c - 48)
+        }
+        if (-not $digits) { return $false }
+
+        $sum = 0L
+        for ($i = 0; $i -lt 512; $i++) {
+            if ($i -ge 148 -and $i -lt 156) { $sum += 32 } else { $sum += [int]$block[$i] }
+        }
+        return $sum -eq $stored
+    }
+
+    [void] Feed([byte[]]$buffer, [int]$count) {
+        $index = 0
+        while ($index -lt $count) {
+            $take = [math]::Min($count - $index, 512 - $this.Filled)
+            [System.Array]::Copy($buffer, $index, $this.Block, $this.Filled, $take)
+            $this.Filled += $take
+            $index += $take
+            $this.Position += $take
+
+            if ($this.Filled -eq 512) {
+                if ($this.IsHeader($this.Block)) {
+                    $this.LastHeader = $this.BlockStart
+                    $this.Have = $true
+                    $this.Headers++
+                }
+                $this.BlockStart += 512
+                $this.Filled = 0
+            }
+        }
+    }
+}
+
+# ------------------------- Resume state -------------------------
+
+function Get-StatePath {
+    param([string]$TargetPath)
+    return (Join-Path $TargetPath $script:StateFileName)
+}
+
+function Save-ResumePoint {
+    param([string]$TargetPath, [string]$GameTitle, [int]$Part, [long]$Offset)
+
+    try {
+        $lines = @("stream-install 2", "game $GameTitle", "part $Part", "offset $Offset")
+        Set-Content -Path (Get-StatePath $TargetPath) -Value $lines -Encoding ASCII
+    } catch { }
+}
+
+function Read-ResumePoint {
+    param([string]$TargetPath, [string]$GameTitle)
+
+    $point = @{ Valid = $false; Part = 0; Offset = [long]0 }
+    $path = Get-StatePath $TargetPath
+    if (-not (Test-Path $path)) { return $point }
+
+    $lines = @(Get-Content -Path $path -ErrorAction SilentlyContinue)
+    if ($lines.Count -lt 4 -or $lines[0] -ne "stream-install 2") { return $point }
+
+    $fields = @{}
+    foreach ($line in $lines[1..($lines.Count - 1)]) {
+        $space = $line.IndexOf(' ')
+        if ($space -lt 0) { continue }
+        $fields[$line.Substring(0, $space)] = $line.Substring($space + 1)
+    }
+
+    if ($fields['game'] -ne $GameTitle) { return $point }
+    try {
+        $point.Part = [int]$fields['part']
+        $point.Offset = [long]$fields['offset']
+        $point.Valid = $point.Part -ge 0
+    } catch { $point.Valid = $false }
+    return $point
+}
+
+function Clear-ResumePoint {
+    param([string]$TargetPath)
+    try { Remove-Item -Path (Get-StatePath $TargetPath) -Force -ErrorAction SilentlyContinue } catch { }
+}
+
+# ------------------------- Manifest resolution -------------------------
+
+function Resolve-ManifestSource {
+    param([string]$Src)
+
+    $result = @{
+        ManifestUrl     = ""
+        DownloadBaseUrl = ""
+        LocalBaseDir    = ""
+        ApiAssets       = @{}
+        Repo            = ""
+        Tag             = ""
+        Token           = ""
+    }
+
+    $result.Token = if ($env:GH_TOKEN) { $env:GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { "" }
+
+    if ($Src -match '^https?://') {
+        $releaseMatch = [regex]::Match($Src, '^https?://github\.com/([^/]+/[^/]+)/releases/(tag|download)/([^/]+)')
+        if ($releaseMatch.Success) {
+            $result.Repo = $releaseMatch.Groups[1].Value
+            $result.Tag = $releaseMatch.Groups[3].Value
+
+            if ($result.Token) {
+                $assets = Get-ReleaseAssets -Repo $result.Repo -Tag $result.Tag -Token $result.Token
+                if ($assets.Count -gt 0) {
+                    $result.ApiAssets = $assets
+                    if ($assets.ContainsKey("game_installer.json")) {
+                        $result.ManifestUrl = $assets["game_installer.json"]
+                        return $result
+                    }
+                    Write-Warning "release $($result.Repo) $($result.Tag) has no game_installer.json asset"
+                } else {
+                    Write-Warning "GitHub API lookup for $($result.Repo) $($result.Tag) failed; falling back to public download URLs."
+                }
+            }
+
+            $result.DownloadBaseUrl = $Src -replace '/releases/(tag|download)/[^/]+.*$', '/releases/download/' + $result.Tag + '/'
+            $result.ManifestUrl = $result.DownloadBaseUrl + "game_installer.json"
+        } else {
+            $result.ManifestUrl = $Src
+            $lastSlash = $Src.LastIndexOf('/')
+            if ($lastSlash -ge 0) { $result.DownloadBaseUrl = $Src.Substring(0, $lastSlash + 1) }
+        }
+    } else {
+        $resolved = (Resolve-Path $Src).Path
+        $result.LocalBaseDir = Split-Path $resolved -Parent
+        $result.ManifestUrl = $resolved
+    }
+
+    return $result
+}
+
+function Get-ReleaseAssets {
+    param([string]$Repo, [string]$Tag, [string]$Token)
+
+    $assets = @{}
+    $uri = "https://api.github.com/repos/$Repo/releases/tags/$Tag"
+    try {
+        $response = Invoke-RestMethod -Uri $uri -Headers @{
+            "Authorization"        = "Bearer $Token"
+            "Accept"               = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+            "User-Agent"           = "stream-game-installer/$($script:Version)"
+        } -ErrorAction Stop
+
+        foreach ($asset in $response.assets) {
+            if ($asset.name -and $asset.id) {
+                $assets[$asset.name] = "https://api.github.com/repos/$Repo/releases/assets/$($asset.id)"
+            }
+        }
+    } catch {
+        Write-Warning "GitHub API request failed: $($_.Exception.Message)"
+    }
+    return $assets
+}
+
+# ------------------------- Mode: pack -------------------------
+
+function Invoke-PackGame {
+    param(
+        [string]$GameDir,
+        [string]$OutputDir,
+        [int]$PartSizeMb = 2000
+    )
+
+    $style = Get-Style
+
+    if (-not $GameDir) { $GameDir = Read-Host "Enter path to game folder" }
+    if (-not $OutputDir) {
+        $OutputDir = Read-Host "Enter output directory [default: .\packed_output]"
+        if (-not $OutputDir) { $OutputDir = ".\packed_output" }
+    }
+
+    $gamePath = (Resolve-Path $GameDir).Path.TrimEnd('\')
+    $outPath = [System.IO.Path]::GetFullPath($OutputDir)
+    New-Item -ItemType Directory -Force -Path $outPath | Out-Null
+
+    $gameTitle = Split-Path $gamePath -Leaf
+
+    $fileStructure = New-Object System.Collections.ArrayList
+    $symlinks = New-Object System.Collections.ArrayList
+    $totalBytes = [uint64]0
+
+    Get-ChildItem -Path $gamePath -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        $relative = $_.FullName.Substring($gamePath.Length + 1) -replace '\\', '/'
+        if ($_.LinkType) {
+            [void]$symlinks.Add([ordered]@{
+                    relative_path = $relative
+                    target        = [string]$_.Target
+                })
+            return
+        }
+        if ($_.PSIsContainer) { return }
+        [void]$fileStructure.Add([ordered]@{
+                relative_path = $relative
+                size_bytes    = [uint64]$_.Length
+            })
+        $totalBytes += [uint64]$_.Length
+    }
+
+    $partBytesTarget = [uint64]$PartSizeMb * 1MB
+
+    Write-Header -Style $style -Title "pack_game $($script:Version)" `
+        -Details ("{0}  {1}  {2}  {3} files" -f $gameTitle, (Format-Bytes $totalBytes), (Get-Dot $style), $fileStructure.Count)
+
+    $tarPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $tarPsi.FileName = $TarPath
+    $tarPsi.Arguments = "-cf - -C `"$gamePath`" ."
+    $tarPsi.RedirectStandardOutput = $true
+    $tarPsi.RedirectStandardError = $true
+    $tarPsi.UseShellExecute = $false
+
+    try {
+        $tarProcess = [System.Diagnostics.Process]::Start($tarPsi)
+    } catch {
+        Write-Error "Failed to launch $($TarPath): $($_.Exception.Message)`nIs it on PATH? (Windows 10 1803+ ships tar.exe at %WINDIR%\System32\tar.exe)"
+        exit 1
+    }
+    $tarStdout = $tarProcess.StandardOutput.BaseStream
+
+    $partFilenames = New-Object System.Collections.ArrayList
+    $partSizes = New-Object System.Collections.ArrayList
+    $partIndex = 0
+    $currentPartWritten = [uint64]0
+    $currentPartStream = $null
+    $archiveBytes = [uint64]0
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastPrint = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $readBuf = New-Object byte[] 1MB
+    while ($true) {
+        $bytesRead = $tarStdout.Read($readBuf, 0, $readBuf.Length)
+        if ($bytesRead -le 0) { break }
+
+        $offset = 0
+        while ($offset -lt $bytesRead) {
+            if ($null -eq $currentPartStream) {
+                $filename = "game_data.tar.{0:D4}" -f $partIndex
+                $partPath = Join-Path $outPath $filename
+                $currentPartStream = [System.IO.File]::Open($partPath, [System.IO.FileMode]::Create)
+                [void]$partFilenames.Add($filename)
+                $currentPartWritten = [uint64]0
+                $partIndex++
+            }
+
+            $spaceLeft = $partBytesTarget - $currentPartWritten
+            $toWrite = [math]::Min($spaceLeft, [uint64]($bytesRead - $offset))
+            $currentPartStream.Write($readBuf, $offset, [int]$toWrite)
+            $currentPartWritten += $toWrite
+            $archiveBytes += $toWrite
+            $offset += [int]$toWrite
+
+            if ($currentPartWritten -ge $partBytesTarget) {
+                $currentPartStream.Close()
+                [void]$partSizes.Add($currentPartWritten)
+                $currentPartStream = $null
+                if ($totalBytes -gt 0) {
+                    Show-Progress -Style $style -Current $archiveBytes -Total $totalBytes -Seconds $sw.Elapsed.TotalSeconds `
+                        -Smoothed ($archiveBytes / [math]::Max(0.1, $sw.Elapsed.TotalSeconds)) -Phase "archiving"
+                }
+            }
+        }
+    }
+    if ($null -ne $currentPartStream) {
+        $currentPartStream.Close()
+        [void]$partSizes.Add($currentPartWritten)
+    }
+
+    $tarProcess.WaitForExit()
+    $tarErr = $tarProcess.StandardError.ReadToEnd()
+    if ($tarProcess.ExitCode -ne 0) {
+        Write-Error "$($TarPath) exited with status $($tarProcess.ExitCode), no usable archive was produced.`n$tarErr"
+        exit 1
+    }
+    if ($partFilenames.Count -eq 0) { Write-Error "No archive parts were produced."; exit 1 }
+
+    if ($style.Escapes) { Write-Host ("`r" + ([char]27) + "[2K") -NoNewline }
+
+    $archiveParts = @()
+    for ($i = 0; $i -lt $partFilenames.Count; $i++) {
+        $archiveParts += [ordered]@{ name = $partFilenames[$i]; size_bytes = [uint64]$partSizes[$i] }
+    }
+
+    $manifest = [ordered]@{
+        format                   = 3
+        game_title               = $gameTitle
+        created_utc              = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        archive_bytes            = $archiveBytes
+        total_uncompressed_bytes = $totalBytes
+        archive_parts            = $archiveParts
+        symlinks                 = @($symlinks)
+        structure                = @($fileStructure)
+    }
+
+    $manifestPath = Join-Path $outPath "game_installer.json"
+    $manifest | ConvertTo-Json -Depth 10 | Set-Content -Path $manifestPath -Encoding UTF8
+
+    Write-Summary -Style $style `
+        -Headline ("Packed into {0} parts  {1}  {2}" -f $archiveParts.Count, (Get-Dot $style), (Format-Bytes $archiveBytes)) `
+        -Path $manifestPath
+}
+
+# ------------------------- Mode: install -------------------------
+
+function Invoke-StreamInstall {
+    param(
+        [string]$InputSource,
+        [string]$InstallDir
+    )
+
+    $style = Get-Style
+
+    if (-not $InputSource) {
+        $InputSource = Read-Host "Enter GitHub Release URL, manifest URL, or local JSON path"
+    }
+
+    $resolved = Resolve-ManifestSource -Src $InputSource
+    $httpClient = New-Object System.Net.Http.HttpClient
+    $httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("stream-game-installer/$($script:Version)")
+
+    if ($resolved.ManifestUrl -match '^https?://') {
+        Write-Host "Fetching manifest from: $($resolved.ManifestUrl)"
+        try {
+            $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $resolved.ManifestUrl)
+            if ($resolved.ApiAssets.Count -gt 0 -and $resolved.Token) {
+                $request.Headers.Authorization = `
+                    New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $resolved.Token)
+            }
+            $response = $httpClient.SendAsync($request).GetAwaiter().GetResult()
+            if (-not $response.IsSuccessStatusCode) {
+                $hint = ""
+                if ([int]$response.StatusCode -eq 404 -and $resolved.ManifestUrl -match '^https://github\.com/') {
+                    $hint = if ($resolved.Token) { "; the token may lack access to this repository" } else { "; private repositories need GH_TOKEN or GITHUB_TOKEN set" }
+                }
+                Write-Error "Failed to fetch manifest (status $([int]$response.StatusCode))$hint"
+                exit 1
+            }
+            $manifestText = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $response.Dispose()
+        } catch {
+            Write-Error "Failed to fetch manifest JSON: $($_.Exception.Message)"
+            exit 1
+        }
+    } else {
+        if (-not (Test-Path $resolved.ManifestUrl)) {
+            Write-Error "Local manifest file not found: $($resolved.ManifestUrl)"
+            exit 1
+        }
+        $manifestText = Get-Content -Raw -Path $resolved.ManifestUrl
+    }
+
+    $manifest = $manifestText | ConvertFrom-Json
+    $gameTitle = if ($manifest.game_title) { $manifest.game_title } else { "Installed_Game" }
+
+    if (-not $InstallDir) {
+        $defaultDir = Join-Path $env:USERPROFILE "Games\$gameTitle"
+        $InstallDir = Read-Host "Enter installation directory [default: $defaultDir]"
+        if (-not $InstallDir) { $InstallDir = $defaultDir }
+    }
+
+    $targetPath = [System.IO.Path]::GetFullPath($InstallDir)
+    New-Item -ItemType Directory -Force -Path $targetPath | Out-Null
+
+    $totalExpectedBytes = [uint64]0
+    if ($manifest.archive_bytes) { $totalExpectedBytes = [uint64]$manifest.archive_bytes }
+    elseif ($manifest.total_uncompressed_bytes) { $totalExpectedBytes = [uint64]$manifest.total_uncompressed_bytes }
+
+    $parts = @()
+    foreach ($item in @($manifest.archive_parts)) {
+        if ($item -is [string]) { $parts += $item }
+        elseif ($item.name) { $parts += [string]$item.name }
+    }
+
+    $resume = Read-ResumePoint -TargetPath $targetPath -GameTitle $gameTitle
+    if ($resume.Valid) { Write-Host "Resuming: part $($resume.Part) from byte $($resume.Offset)" }
+
+    Write-Header -Style $style -Title "stream_install $($script:Version)" `
+        -Details ("{0}  {1}  {2}  {3}  {4} part(s)" -f $gameTitle, (Format-Bytes $totalExpectedBytes), (Get-Dot $style), $targetPath, $parts.Count)
+
+    $tarPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $tarPsi.FileName = $TarPath
+    $tarPsi.Arguments = "-xf - -C `"$targetPath`""
+    $tarPsi.RedirectStandardInput = $true
+    $tarPsi.RedirectStandardError = $true
+    $tarPsi.UseShellExecute = $false
+
+    try {
+        $tarProcess = [System.Diagnostics.Process]::Start($tarPsi)
+    } catch {
+        Write-Error "Failed to launch $($TarPath): $($_.Exception.Message)`nIs it on PATH? (Windows 10 1803+ ships tar.exe at %WINDIR%\System32\tar.exe)"
+        exit 1
+    }
+    $tarStdin = $tarProcess.StandardInput.BaseStream
+    $tarStderrTask = $tarProcess.StandardError.ReadToEndAsync()
+
+    $scanner = [TarScanner]::new()
+    $bytesProcessed = [uint64]0
+    $startTime = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastPrint = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastCheckpoint = [System.Diagnostics.Stopwatch]::StartNew()
+    $smoothed = 0.0
+    $previousBytes = [uint64]0
+    $fatalError = $false
+    $pipeWriteFailed = $false
+    $markPart = -1
+    $markOffset = [long]0
+    $seenHeaders = 0
+    $currentPart = 0
+
+    for ($partNumber = 0; $partNumber -lt $parts.Count; $partNumber++) {
+        if ($resume.Valid -and $partNumber -lt $resume.Part) { continue }
+        $currentPart = $partNumber
+        $startOffset = [long]0
+        if ($resume.Valid -and $partNumber -eq $resume.Part) {
+            $startOffset = $resume.Offset
+            Write-Host "  part $partNumber`: resuming at member boundary $startOffset"
+            $resume.Valid = $false
+        }
+        $scanner.Reset($startOffset)
+        $seenHeaders = 0
+
+        $item = $parts[$partNumber]
+        $source = $item
+        if ($source -notmatch '^https?://') {
+            if ($resolved.ApiAssets.Count -gt 0 -and $resolved.ApiAssets.ContainsKey($item)) {
+                $source = $resolved.ApiAssets[$item]
+            } elseif ($resolved.DownloadBaseUrl) {
+                $source = $resolved.DownloadBaseUrl + $item
+            } elseif ($resolved.LocalBaseDir) {
+                $source = Join-Path $resolved.LocalBaseDir $item
+            }
+        }
+
+        $isHttp = $source -match '^https?://'
+        if (-not $isHttp -and -not (Test-Path $source)) {
+            Write-Error "Cannot read part: $source"
+            $fatalError = $true
+            break
+        }
+
+        Write-Host ""
+        Write-Host ("  [{0}/{1}] {2}" -f ($partNumber + 1), $parts.Count, (Split-Path $item -Leaf))
+
+        $bytesWrittenThisPart = [uint64]0
+        $partOk = $false
+
+        for ($attempt = 0; $attempt -le $script:MaxPartRetries; $attempt++) {
+            try {
+                if ($isHttp) {
+                    $resuming = ($bytesWrittenThisPart + $startOffset) -gt 0
+                    $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $source)
+                    if ($resolved.Token -and $source -match '^https://api\.github\.com/') {
+                        $request.Headers.Authorization = `
+                            New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $resolved.Token)
+                        $request.Headers.Accept.ParseAdd("application/octet-stream")
+                    }
+                    if ($resuming) {
+                        $request.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue([long]($startOffset + $bytesWrittenThisPart), $null)
+                    }
+
+                    $response = $httpClient.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+
+                    if ($resuming -and $response.StatusCode -eq [System.Net.HttpStatusCode]::OK) {
+                        Write-Error "The server ignored the resume request and sent the whole file again; continuing would duplicate bytes already handed to tar."
+                        $response.Dispose()
+                        break
+                    }
+                    if (-not $response.IsSuccessStatusCode) { throw "HTTP $([int]$response.StatusCode)" }
+                    $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                } else {
+                    $stream = [System.IO.File]::OpenRead($source)
+                    if ($startOffset -gt 0) { [void]$stream.Seek($startOffset, [System.IO.SeekOrigin]::Begin) }
+                }
+
+                $buffer = New-Object byte[] $script:ChunkSize
+                while ($true) {
+                    $read = $stream.Read($buffer, 0, $buffer.Length)
+                    if ($read -le 0) { break }
+
+                    try {
+                        $tarStdin.Write($buffer, 0, $read)
+                    } catch {
+                        $pipeWriteFailed = $true
+                        throw
+                    }
+
+                    $scanner.Feed($buffer, $read)
+                    if ($scanner.Have -and $scanner.Headers -gt $seenHeaders) {
+                        $seenHeaders = $scanner.Headers
+                        $markPart = $currentPart
+                        $markOffset = $scanner.LastHeader
+                    }
+                    $bytesWrittenThisPart += $read
+                    $bytesProcessed += $read
+                    $previousBytes = $bytesProcessed
+
+                    if ($lastPrint.Elapsed.TotalMilliseconds -ge 200) {
+                        $elapsed = [math]::Max(0.2, $startTime.Elapsed.TotalSeconds)
+                        $instant = $bytesProcessed / $elapsed
+                        $smoothed = if ($smoothed -le 0) { $instant } else { $smoothed * 0.7 + $instant * 0.3 }
+                        Show-Progress -Style $style -Current $bytesProcessed -Total $totalExpectedBytes `
+                            -Seconds $elapsed -Smoothed $smoothed -Phase "streaming"
+                        $lastPrint.Restart()
+                    }
+
+                    if ($lastCheckpoint.Elapsed.TotalSeconds -ge 2 -and $markPart -ge 0) {
+                        Save-ResumePoint -TargetPath $targetPath -GameTitle $gameTitle -Part $markPart -Offset $markOffset
+                        $lastCheckpoint.Restart()
+                    }
+                }
+
+                $stream.Dispose()
+                if ($isHttp) { $response.Dispose() }
+                $partOk = $true
+                break
+            } catch {
+                if ($pipeWriteFailed) {
+                    Write-Error "tar stopped reading the stream, so the download cannot continue."
+                    break
+                }
+                if ($attempt -eq $script:MaxPartRetries) {
+                    Write-Error "Giving up on this part after $($script:MaxPartRetries) retries ($($_.Exception.Message))."
+                    break
+                }
+                $backoffMs = [math]::Min(20000, [int](500 * [math]::Pow(2, $attempt)))
+                Write-Host ("  transient error ({0}); retrying in {1} ms [attempt {2}/{3}]" -f `
+                        $_.Exception.Message, $backoffMs, ($attempt + 1), $script:MaxPartRetries)
+                Start-Sleep -Milliseconds $backoffMs
+            }
+        }
+
+        if ($pipeWriteFailed -or -not $partOk) {
+            $fatalError = $true
+            break
+        }
+        if ($markPart -ge 0) {
+            Save-ResumePoint -TargetPath $targetPath -GameTitle $gameTitle -Part $markPart -Offset $markOffset
+        }
+    }
+
+    try { $tarStdin.Close() } catch { }
+    $tarProcess.WaitForExit()
+    $tarError = ""
+    try { $tarError = $tarStderrTask.GetAwaiter().GetResult() } catch { }
+    $httpClient.Dispose()
+
+    if ($style.Escapes) { Write-Host "" }
+
+    if ($fatalError -or $pipeWriteFailed) {
+        Write-Error "Installation stopped. Rerun the same command to resume from the last checkpoint."
+        exit 1
+    }
+    if ($tarProcess.ExitCode -ne 0) {
+        Write-Error "$($TarPath) exited with status $($tarProcess.ExitCode), the extraction is incomplete.`n$tarError"
+        exit 1
+    }
+
+    $restored = Restore-Symlinks -Manifest $manifest -TargetPath $targetPath
+    if ($restored -gt 0) { Write-Host ("  restored {0} symlink(s)" -f $restored) }
+
+    Clear-ResumePoint -TargetPath $targetPath
+
+    $elapsed = $startTime.Elapsed.TotalSeconds
+    $memberCount = @($manifest.structure).Count
+    $rate = if ($elapsed -gt 0) { Format-Rate ($bytesProcessed / $elapsed) } else { "--" }
+    Write-Summary -Style $style `
+        -Headline ("Installed {0} files  {1}  {2} in {3}  ({4})" -f $memberCount, (Get-Dot $style), `
+            (Format-Bytes $bytesProcessed), (Format-Time $elapsed), $rate) `
+        -Path $targetPath
+}
+
+function Restore-Symlinks {
+    param($Manifest, [string]$TargetPath)
+
+    $links = @($Manifest.symlinks)
+    if ($links.Count -eq 0) { return 0 }
+
+    $restored = 0
+    foreach ($link in $links) {
+        if (-not $link.relative_path) { continue }
+        $path = Join-Path $TargetPath ($link.relative_path -replace '/', '\')
+        $want = [string]$link.target
+
+        $item = Get-Item -Path $path -Force -ErrorAction SilentlyContinue
+        if ($item -and $item.LinkType -and ([string]$item.Target -eq $want)) { continue }
+
+        try {
+            if ($item -and -not $item.LinkType) {
+                if ($item.PSIsContainer) { Remove-Item -Path $path -Recurse -Force }
+                else { Remove-Item -Path $path -Force }
+            }
+            $parent = Split-Path $path -Parent
+            if ($parent -and -not (Test-Path $parent)) {
+                New-Item -ItemType Directory -Force -Path $parent | Out-Null
+            }
+            New-Item -ItemType SymbolicLink -Path $path -Target $want -Force -ErrorAction Stop | Out-Null
+            $restored++
+        } catch {
+            Write-Warning ("could not restore symlink {0} -> {1}: {2}`n  Creating links on Windows needs Developer Mode or an elevated shell." `
+                -f $link.relative_path, $want, $_.Exception.Message)
+        }
+    }
+    return $restored
+}
+
+# ------------------------- Mode: speedtest -------------------------
+
+function Invoke-SpeedTest {
+    param([string]$InputSource)
+
+    $style = Get-Style
+
+    if (-not $InputSource) {
+        $InputSource = Read-Host "Enter GitHub Release URL, manifest URL, or local JSON path"
+    }
+
+    $resolved = Resolve-ManifestSource -Src $InputSource
+    $httpClient = New-Object System.Net.Http.HttpClient
+    $httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("stream-game-installer/$($script:Version)")
+    $httpClient.Timeout = [TimeSpan]::FromSeconds(60)
+
+    if ($resolved.ManifestUrl -match '^https?://') {
+        Write-Host "Fetching manifest from: $($resolved.ManifestUrl)"
+        try {
+            $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $resolved.ManifestUrl)
+            if ($resolved.ApiAssets.Count -gt 0 -and $resolved.Token) {
+                $request.Headers.Authorization = `
+                    New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $resolved.Token)
+            }
+            $response = $httpClient.SendAsync($request).GetAwaiter().GetResult()
+            if (-not $response.IsSuccessStatusCode) {
+                Write-Error "Failed to fetch manifest (status $([int]$response.StatusCode))"
+                exit 1
+            }
+            $manifestText = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $response.Dispose()
+        } catch {
+            Write-Error "Failed to fetch manifest JSON: $($_.Exception.Message)"
+            exit 1
+        }
+    } else {
+        $manifestText = Get-Content -Raw -Path $resolved.ManifestUrl
+    }
+
+    $manifest = $manifestText | ConvertFrom-Json
+    $gameTitle = if ($manifest.game_title) { $manifest.game_title } else { "Unknown_Game" }
+    $totalBytes = [uint64]0
+    if ($manifest.archive_bytes) { $totalBytes = [uint64]$manifest.archive_bytes }
+    elseif ($manifest.total_uncompressed_bytes) { $totalBytes = [uint64]$manifest.total_uncompressed_bytes }
+
+    $parts = @()
+    foreach ($item in @($manifest.archive_parts)) {
+        if ($item -is [string]) { $parts += $item }
+        elseif ($item.name) { $parts += [string]$item.name }
+    }
+
+    Write-Header -Style $style -Title "speedtest" `
+        -Details ("{0}  {1}  {2}  {3} part(s)" -f $gameTitle, (Format-Bytes $totalBytes), (Get-Dot $style), $parts.Count)
+    Write-Host ("  sampling {0} per part, no full download`n" -f (Format-Bytes $script:SampleBytes))
+
+    $speeds = @()
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $source = $parts[$i]
+        if ($source -notmatch '^https?://') {
+            if ($resolved.ApiAssets.Count -gt 0 -and $resolved.ApiAssets.ContainsKey($parts[$i])) {
+                $source = $resolved.ApiAssets[$parts[$i]]
+            } elseif ($resolved.DownloadBaseUrl) {
+                $source = $resolved.DownloadBaseUrl + $parts[$i]
+            } elseif ($resolved.LocalBaseDir) {
+                $source = Join-Path $resolved.LocalBaseDir $parts[$i]
+            }
+        }
+        if ($source -notmatch '^https?://') { continue }
+
+        $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $source)
+        if ($resolved.Token -and $source -match '^https://api\.github\.com/') {
+            $request.Headers.Authorization = `
+                New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $resolved.Token)
+            $request.Headers.Accept.ParseAdd("application/octet-stream")
+        }
+        $request.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue(0, [long]($script:SampleBytes - 1))
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $received = [uint64]0
+        try {
+            $response = $httpClient.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            $buffer = New-Object byte[] 65536
+
+            while ($received -lt $script:SampleBytes) {
+                $toRead = [math]::Min($buffer.Length, [int]($script:SampleBytes - $received))
+                $read = $stream.Read($buffer, 0, $toRead)
+                if ($read -le 0) { break }
+                $received += $read
+            }
+            $stream.Dispose()
+            $response.Dispose()
+            $sw.Stop()
+
+            if ($received -eq 0 -or $sw.Elapsed.TotalSeconds -le 0) {
+                Write-Host ("  [{0}/{1}] {2} -> no data" -f ($i + 1), $parts.Count, $parts[$i])
+                continue
+            }
+            $mbps = ($received / 1MB) / $sw.Elapsed.TotalSeconds
+            $speeds += $mbps
+            Write-Host ("  [{0}/{1}] {2,-30} {3,8}" -f ($i + 1), $parts.Count, $parts[$i], (Format-Rate $mbps))
+        } catch {
+            Write-Host ("  [{0}/{1}] {2} -> failed ({3})" -f ($i + 1), $parts.Count, $parts[$i], $_.Exception.Message)
+        }
+    }
+
+    $httpClient.Dispose()
+
+    if ($speeds.Count -eq 0) {
+        Write-Error "Could not sample any part; check the connection or the manifest URL."
+        exit 1
+    }
+
+    $avg = ($speeds | Measure-Object -Average).Average
+    $minS = ($speeds | Measure-Object -Minimum).Minimum
+    $maxS = ($speeds | Measure-Object -Maximum).Maximum
+    $variance = ($speeds | ForEach-Object { [math]::Pow($_ - $avg, 2) } | Measure-Object -Average).Average
+    $stddev = [math]::Sqrt($variance)
+    $eta = if ($avg -gt 0) { $totalBytes / 1MB / $avg } else { -1 }
+
+    Write-Host ""
+    Write-Host "  ==================== summary ===================="
+    Write-Host ("  parts sampled : {0} / {1}" -f $speeds.Count, $parts.Count)
+    Write-Host ("  average       : {0}" -f (Format-Rate $avg))
+    Write-Host ("  min / max     : {0} / {1}" -f (Format-Rate $minS), (Format-Rate $maxS))
+    Write-Host -NoNewline ("  std deviation : {0}" -f (Format-Rate $stddev))
+    if ($avg -gt 0 -and ($stddev / $avg) -gt 0.25) {
+        Write-Host "  <- high variance: server-side throttling or an unstable link"
+    } else {
+        Write-Host "  (consistent)"
+    }
+    Write-Host ("  full install  : {0} for {1}" -f (Format-Time $eta), (Format-Bytes $totalBytes))
+    Write-Host "  ================================================"
+    Write-Host "  Note: short samples, not sustain rates over a multi-hour transfer."
+    Write-Host ""
+}
+
+# ------------------------- Dispatch -------------------------
+
+switch ($Mode) {
+    "pack" { Invoke-PackGame -GameDir $GameDir -OutputDir $OutputDir -PartSizeMb $PartSizeMb }
+    "install" { Invoke-StreamInstall -InputSource $InputSource -InstallDir $InstallDir }
+    "speedtest" { Invoke-SpeedTest -InputSource $InputSource }
+    default {
+        $style = Get-Style
+        Write-Header -Style $style -Title "Stream Game Installer $($script:Version)" `
+            -Details "streaming tar, no archive on disk"
+        Write-Host "  1  Pack a game folder into split parts"
+        Write-Host ("  2  Install by streaming {0} resumable" -f (Get-Dot $style))
+        Write-Host "  3  Test download speed and get an ETA"
+        Write-Host ""
+        $choice = Read-Host "  Choose [1-3]"
+
+        switch ($choice) {
+            "1" { Invoke-PackGame -GameDir $GameDir -OutputDir $OutputDir -PartSizeMb $PartSizeMb }
+            "2" {
+                if (-not $env:GH_TOKEN -and -not $env:GITHUB_TOKEN) {
+                    Write-Host ("  {0} private repositories need GH_TOKEN set" -f (Get-Dot $style))
+                    Write-Host ""
+                }
+                Invoke-StreamInstall -InputSource $InputSource -InstallDir $InstallDir
+            }
+            "3" { Invoke-SpeedTest -InputSource $InputSource }
+            default { Write-Host "  unknown choice"; exit 1 }
+        }
+    }
+}
