@@ -36,7 +36,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.12.0";
+constexpr const char* kVersion = "5.13.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -546,9 +546,28 @@ bool apply_removals(const json& manifest, const fs::path& target, size_t& remove
 void write_install_record(const fs::path& target, const std::string& title,
                           const std::string& created, uint64_t archive_bytes,
                           const json& manifest) {
+    json applied = json::array();
+    {
+        std::ifstream in(target / ".stream-install.json");
+        if (in) {
+            json previous;
+            try { in >> previous; } catch (const json::exception&) { previous = json::object(); }
+            if (previous.contains("applied") && previous["applied"].is_array()) {
+                applied = previous["applied"];
+            }
+        }
+    }
+    const std::string version = manifest.value("target_version", std::string());
+    bool known = false;
+    for (const auto& entry : applied) {
+        if (entry.is_string() && entry.get<std::string>() == version) known = true;
+    }
+    if (!version.empty() && !known) applied.push_back(version);
+
     const json record = {
         {"game_title", title},
-        {"target_version", manifest.value("target_version", std::string())},
+        {"target_version", version},
+        {"applied", applied},
         {"created_utc", created},
         {"base_id", manifest.contains("structure") ? structure_id(manifest["structure"])
                                                    : std::string("")},
@@ -595,6 +614,43 @@ bool restore_symlinks(const json& manifest, const fs::path& target, std::string&
 }
 
 }  // namespace
+
+
+// Resolves a manifest's `next` and replaces this process with it, so a chain walks
+// itself with no state carried between steps.
+[[noreturn]] void follow_next(const json& manifest, const std::string& base_url,
+                              const std::map<std::string, GitHubAsset>& api_assets,
+                              const std::string& manifest_url, const fs::path& target_path) {
+    const std::string next = manifest.value("next", std::string());
+    if (next.empty()) fail("follow_next called without a next");
+
+    std::string following = next;
+    if (!is_url(following)) {
+        const auto asset = api_assets.find(following);
+        if (asset != api_assets.end()) {
+            following = asset->second.api_url;
+        } else if (!base_url.empty()) {
+            following = base_url + following;
+        } else if (is_url(manifest_url)) {
+            const size_t slash = manifest_url.find_last_of('/');
+            if (slash != std::string::npos) {
+                following = manifest_url.substr(0, slash + 1) + following;
+            }
+        } else {
+            following = (fs::path(manifest_url).parent_path() / following).string();
+        }
+    }
+
+    if (following == manifest_url) fail("manifest points at itself as the next update");
+
+    std::cout << "\n  next: " << next << std::endl;
+    std::cout << "  continuing with the following update" << std::endl;
+
+    const std::string self = "/proc/self/exe";
+    execl(self.c_str(), self.c_str(), following.c_str(), target_path.c_str(),
+          static_cast<char*>(nullptr));
+    fail("cannot hand over to the next update at " + following);
+}
 
 int main(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
@@ -898,34 +954,39 @@ int main(int argc, char* argv[]) {
         sources.push_back(std::move(source));
     }
 
-    // Pointing an installed game at the base pack re-downloads the whole game, which
-    // is never what someone means when the base manifest carries a chain.
-    if (!check_only && !force_reinstall && !manifest.value("patch", false) &&
-        !manifest.value("next", std::string()).empty()) {
+    const std::string target_version = manifest.value("target_version", std::string());
+    if (!check_only) {
         json record = json::object();
         std::ifstream record_in(target_path / ".stream-install.json");
         if (record_in) {
             try { record_in >> record; } catch (const json::exception&) { record = json::object(); }
         }
         const std::string installed_version = record.value("target_version", std::string());
-        if (!installed_version.empty()) {
-            std::cerr << "  this folder already has " << installed_version
-                      << " and the source you gave is the base pack, which would download"
-                         " everything again." << std::endl;
-            std::cerr << "  apply the update instead: " << manifest.value("next", std::string())
-                      << "  (or pass --force to reinstall the base)" << std::endl;
-            return 2;
-        }
-    }
 
-    const std::string target_version = manifest.value("target_version", std::string());
-    if (!check_only && !target_version.empty()) {
-        json record = json::object();
-        std::ifstream record_in(target_path / ".stream-install.json");
-        if (record_in) {
-            try { record_in >> record; } catch (const json::exception&) { record = json::object(); }
+        // An installed game pointed at a base pack should never re-download the base:
+        // the base's next is where the machine actually needs to go.
+        if (!installed_version.empty() && !force_reinstall && !manifest.value("patch", false) &&
+            !manifest.value("next", std::string()).empty()) {
+            std::cout << "  " << installed_version << " is already installed; skipping the base pack"
+                      << std::endl;
+            follow_next(manifest, base_url, api_assets, manifest_url, target_path);
         }
-        if (record.value("target_version", std::string()) == target_version) {
+
+        // Any step this folder has already applied is skipped, so pointing a v479
+        // install at the base cannot walk it backwards through the chain.
+        bool step_applied = (!target_version.empty() && installed_version == target_version);
+        if (!step_applied && record.contains("applied") && record["applied"].is_array()) {
+            for (const auto& done : record["applied"]) {
+                if (done.is_string() && done.get<std::string>() == target_version) step_applied = true;
+            }
+        }
+
+        if (step_applied && !target_version.empty()) {
+            if (!manifest.value("next", std::string()).empty()) {
+                std::cout << "  already at " << target_version << "; looking for the next update"
+                          << std::endl;
+                follow_next(manifest, base_url, api_assets, manifest_url, target_path);
+            }
             std::cout << "  already at " << target_version << "; nothing to do" << std::endl;
             return 0;
         }
@@ -1190,35 +1251,8 @@ int main(int argc, char* argv[]) {
                          manifest.value("archive_bytes", uint64_t {0}), manifest);
     clear_resume(target_path);
 
-    const std::string next = manifest.value("next", std::string());
-    if (!next.empty()) {
-        std::string following = next;
-        if (!is_url(following)) {
-            if (!api_assets.empty() && api_assets.find(following) != api_assets.end()) {
-                following = api_assets[following].api_url;
-            } else if (!base_url.empty()) {
-                following = base_url + following;
-            } else if (is_url(manifest_url)) {
-                const size_t slash = manifest_url.find_last_of('/');
-                if (slash != std::string::npos) {
-                    following = manifest_url.substr(0, slash + 1) + following;
-                }
-            } else {
-                following = (fs::path(manifest_url).parent_path() / following).string();
-            }
-        }
-
-        if (following == manifest_url) {
-            fail("manifest points at itself as the next update");
-        }
-
-        std::cout << "\n  next: " << next << std::endl;
-        std::cout << "  continuing with the following update" << std::endl;
-
-        const std::string self = "/proc/self/exe";
-        execl(self.c_str(), self.c_str(), following.c_str(), target_path.c_str(),
-              static_cast<char*>(nullptr));
-        fail("cannot hand over to the next update at " + following);
+    if (!manifest.value("next", std::string()).empty()) {
+        follow_next(manifest, base_url, api_assets, manifest_url, target_path);
     }
 
     const double elapsed =

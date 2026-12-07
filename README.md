@@ -259,8 +259,11 @@ stream_install https://github.com/OWNER/REPO/releases/tag/FH6 ~/Games/FH6
 # base installed -> next -> v461 -> next -> v479 ... until there is nothing left
 ```
 
-Each step records its own `target_version`, and an update that is already
-installed is skipped before downloading anything.
+Pointing an installed game at the **base** URL is safe: the installer sees the
+installed version, skips the base pack entirely, and walks the chain to apply
+only what is missing. Every step's `target_version` is appended to `applied` in
+`.stream-install.json`, so re-running the same command re-downloads nothing and
+cannot walk a v479 install backwards through v461.
 
 ### Is there an update?
 
