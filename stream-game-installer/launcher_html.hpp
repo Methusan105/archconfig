@@ -40,14 +40,6 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 .bar.live>div{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.16) 0 9px,transparent 9px 18px);
   animation:stripe 1s linear infinite}
 @keyframes stripe{from{background-position:0 0}to{background-position:25.4px 0}}
-.console-col{grid-column:1 / -1}
-.console-head{display:flex;align-items:baseline;gap:10px;margin:0 0 6px;font-size:12px;
-  color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
-.console{margin:0;background:#0b0e13;color:#cfdaea;border:1px solid var(--line);border-radius:10px;
-  padding:14px 16px;height:46vh;min-height:180px;resize:vertical;overflow:auto;
-  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.55;
-  white-space:pre-wrap;word-break:break-word;tab-size:4}
-@media (prefers-color-scheme:light){.console{background:#0f131a;color:#d7e2f0}}
 .figures{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
 .figures div{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
 .figures span{display:block;font-size:11px;color:var(--dim);letter-spacing:.04em;text-transform:uppercase}
@@ -103,13 +95,9 @@ button.danger{color:var(--bad);border-color:var(--bad)}
       <button id="stop" class="danger" disabled>Stop</button>
     </div>
 
-    <div class="hint" style="margin-top:12px">Live progress, speed and ETA are in the console below.</div>
+    <div class="hint" style="margin-top:12px">Progress, speed and ETA are printed by the installer in your terminal. Close this window whenever you like — the transfer keeps its place.</div>
     <div class="state bad" id="state" style="display:none"></div>
   </aside>
-  <section class="console-col">
-    <div class="console-head"><span>Console</span><span class="hint" id="console-hint">installer output, live</span></div>
-    <pre id="console" class="console">—</pre>
-  </section>
 </main>
 <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);align-items:center;justify-content:center;z-index:9">
   <div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(560px,92vw);max-height:80vh;display:flex;flex-direction:column">
@@ -234,7 +222,6 @@ async function install() {
     return;
   }
   startPolling();
-  refreshConsole();
 }
 
 function startPolling() {
@@ -248,7 +235,6 @@ function startPolling() {
       $("pause").textContent = paused ? "Resume" : "Pause";
       $("pause").disabled = false;
       $("state").style.display = "none";
-      refreshConsole();
       return;
     }
     if (s.error) {
@@ -257,22 +243,11 @@ function startPolling() {
     } else {
       $("state").style.display = "none";
     }
-    refreshConsole();
     refreshGo();
     $("stop").disabled = true;
     $("pause").disabled = true;
     clearInterval(poll);
   }, 2000);
-}
-
-async function refreshConsole() {
-  const r = await fetch("/api/log?tail=60&dir=" + encodeURIComponent($("dir").value.trim()))
-              .then(r => r.json()).catch(() => null);
-  if (!r || !r.lines) return;
-  const el = $("console");
-  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
-  el.textContent = r.lines.slice(-24).join("\n") || "—";
-  if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
 let paused = false;
