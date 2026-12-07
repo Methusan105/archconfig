@@ -168,9 +168,15 @@ Notes:
   with a bearer token, so the API is the only path that works for them.
 - The speed numbers come from the archive bytes received, not from the final
   unpacked size.
-- Peak memory is about 42 MB: a 32 MiB stream buffer, an 8 MiB socket buffer and
-  the process itself. A run ends when the last byte is extracted rather than
+- Peak memory is about 69 MB on one connection (a 32 MiB stream buffer plus the
+  process and curl), rising to ~96 MB with the default two connections because
+  of the reorder window. A run ends when the last byte is extracted rather than
   waiting out a checkpoint timer.
+- `--connections N` splits each part into 8 MiB ranges across N connections,
+  claimed from a shared cursor so the faster one does more, with an ordered
+  window of `N + 1` slots in front of tar. Measured on a real release, 20 s
+  samples: 1 → 11.2 MB/s, 2 → 20-24, 3 → 22-29, 4 and 6 → ~18-20. Two is the
+  default; three is the fastest measured, and more than three is slower.
 - Sources are checksummed in `PKGBUILD`; run `updpkgsums` after editing any of
   them.
 ### Shipping an update

@@ -38,7 +38,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.15.0";
+constexpr const char* kVersion = "5.16.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -202,7 +202,9 @@ struct StreamContext {
     TarScanner* scanner;
 };
 
-bool push_bytes(StreamContext& ctx, const char* data, size_t size) {
+// Moves bytes into the ring without touching the progress counter; parallel range
+// workers already counted them as they arrived.
+bool push_ring(StreamContext& ctx, const char* data, size_t size) {
     size_t done = 0;
     while (done < size) {
         if (ctx.abort->load(std::memory_order_acquire)) return false;
@@ -216,9 +218,14 @@ bool push_bytes(StreamContext& ctx, const char* data, size_t size) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         }
-        if (ctx.scanner != nullptr) ctx.scanner->feed(data + done, piece);
         done += piece;
+        if (ctx.scanner != nullptr) ctx.scanner->feed(data + done - piece, piece);
     }
+    return true;
+}
+
+bool push_bytes(StreamContext& ctx, const char* data, size_t size) {
+    if (!push_ring(ctx, data, size)) return false;
     ctx.downloaded->fetch_add(size, std::memory_order_relaxed);
     return true;
 }
@@ -693,6 +700,207 @@ std::vector<ChainStep> preview_chain(CURL* curl, const json& first, const std::s
     return steps;
 }
 
+
+uint64_t remote_size(CURL* curl, const std::string& url, const std::string& token, bool api_asset) {
+    const Request request = github_request(url, token, api_asset);
+    curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+    curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, nullptr);
+    apply_protocols(curl, request.headers != nullptr);
+
+    const CURLcode result = curl_easy_perform(curl);
+    curl_easy_setopt(curl, CURLOPT_NOBODY, 0L);
+    if (result != CURLE_OK) return 0;
+
+    curl_off_t length = 0;
+    curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length);
+    return length > 0 ? static_cast<uint64_t>(length) : 0;
+}
+
+// Parallel range download for one part. Chunks are claimed from a shared cursor so
+// the faster connection takes more of them, and a small ordered window feeds tar in
+// file order -- tar cannot see bytes out of order, so the window is what bounds how
+// far one connection may run ahead.
+constexpr uint64_t kRangeChunk = 8 * 1024 * 1024;
+constexpr size_t kRangeWindow = 4;
+
+enum class RangeResult { Ok, Unsupported, Failed };
+
+struct RangeSlot {
+    std::vector<char> data;
+    size_t filled = 0;
+    bool ready = false;
+};
+
+struct RangeSink {
+    std::vector<char>* data;
+    size_t expected;
+    size_t filled = 0;
+    std::atomic<uint64_t>* counter;
+    std::atomic<bool>* abort;
+};
+
+size_t write_to_slot(void* contents, size_t size, size_t nmemb, void* userp) {
+    auto* sink = static_cast<RangeSink*>(userp);
+    const size_t total = size * nmemb;
+    if (sink->filled + total > sink->expected) return 0;
+    std::memcpy(sink->data->data() + sink->filled, contents, total);
+    sink->filled += total;
+    sink->counter->fetch_add(total, std::memory_order_relaxed);
+    return sink->abort->load(std::memory_order_acquire) ? 0 : total;
+}
+
+std::string build_range(uint64_t start, uint64_t end) {
+    return std::to_string(start) + "-" + std::to_string(end);
+}
+
+RangeResult stream_part_parallel(const std::string& url, const std::string& token, bool api_asset,
+                                 uint64_t size, StreamContext& ctx, int connections,
+                                 std::string& error) {
+    if (size <= kRangeChunk * 2) return RangeResult::Unsupported;
+
+    const uint64_t chunks = (size + kRangeChunk - 1) / kRangeChunk;
+    const size_t window = std::max<size_t>(2, std::min<size_t>(kRangeWindow, connections + 1));
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::vector<RangeSlot> slots(window);
+    for (auto& slot : slots) slot.data.resize(kRangeChunk);
+
+    uint64_t next_claim = 0;
+    uint64_t emit = 0;
+    bool stop = false;
+    bool unsupported = false;
+    std::string failure;
+
+    std::thread merger([&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (emit < chunks) {
+            wake.wait(lock, [&] { return stop || slots[emit % window].ready; });
+            if (stop) return;
+            RangeSlot& slot = slots[emit % window];
+            const size_t bytes = slot.filled;
+            lock.unlock();
+            const bool pushed = push_ring(ctx, slot.data.data(), bytes);
+            lock.lock();
+            if (!pushed) {
+                stop = true;
+                failure = "extraction stopped early, aborting download";
+                wake.notify_all();
+                return;
+            }
+            slot.ready = false;
+            slot.filled = 0;
+            ++emit;
+            wake.notify_all();
+        }
+    });
+
+    auto worker = [&] {
+        CURL* handle = curl_easy_init();
+        if (handle == nullptr) {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+            failure = "curl initialisation failed";
+            wake.notify_all();
+            return;
+        }
+        base_curl_options(handle);
+        // GitHub's asset CDN refuses HTTP/2 streams that carry a Range header.
+        curl_easy_setopt(handle, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+        Request request = github_request(url, token, api_asset);
+
+        while (true) {
+            uint64_t index = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                wake.wait(lock, [&] {
+                    return stop || (next_claim < chunks && next_claim < emit + window);
+                });
+                if (stop || next_claim >= chunks) break;
+                index = next_claim++;
+            }
+
+            const uint64_t start = index * kRangeChunk;
+            const uint64_t end = std::min(size, start + kRangeChunk) - 1;
+            const size_t expected = static_cast<size_t>(end - start + 1);
+            const std::string range = build_range(start, end);
+            bool done = false;
+
+            for (int attempt = 1; attempt <= 3 && !done; ++attempt) {
+                RangeSink sink {&slots[index % window].data, expected, 0, ctx.downloaded, ctx.abort};
+                curl_easy_setopt(handle, CURLOPT_URL, request.url.c_str());
+                curl_easy_setopt(handle, CURLOPT_HTTPHEADER, request.headers);
+                curl_easy_setopt(handle, CURLOPT_RANGE, range.c_str());
+                curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, write_to_slot);
+                curl_easy_setopt(handle, CURLOPT_WRITEDATA, &sink);
+                apply_protocols(handle, request.headers != nullptr);
+
+                const CURLcode result = curl_easy_perform(handle);
+                long status = 0;
+                curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
+
+                if (result == CURLE_OK && sink.filled == expected) {
+                    done = true;
+                    break;
+                }
+                if (status == 200) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stop = true;
+                    unsupported = true;
+                    wake.notify_all();
+                    curl_easy_cleanup(handle);
+                    return;
+                }
+                if (ctx.abort->load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stop = true;
+                    failure = "extraction stopped early, aborting download";
+                    wake.notify_all();
+                    curl_easy_cleanup(handle);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
+            }
+
+            if (!done) {
+                std::lock_guard<std::mutex> lock(mutex);
+                stop = true;
+                failure = url + " range " + range + " failed";
+                wake.notify_all();
+                curl_easy_cleanup(handle);
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                slots[index % window].filled = expected;
+                slots[index % window].ready = true;
+            }
+            wake.notify_all();
+        }
+        curl_easy_cleanup(handle);
+    };
+
+    std::vector<std::thread> workers;
+    for (int i = 0; i < connections; ++i) workers.emplace_back(worker);
+    for (auto& thread : workers) thread.join();
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (emit < chunks && !unsupported) stop = true;
+        wake.notify_all();
+    }
+    merger.join();
+
+    if (unsupported) return RangeResult::Unsupported;
+    if (!failure.empty()) {
+        error = failure;
+        return RangeResult::Failed;
+    }
+    return RangeResult::Ok;
+}
+
 [[noreturn]] void follow_next(const json& manifest, const std::string& base_url,
                               const std::map<std::string, GitHubAsset>& api_assets,
                               const std::string& manifest_url, const fs::path& target_path) {
@@ -721,6 +929,7 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> args;
     bool check_only = false;
     bool force_reinstall = false;
+    int connections = 2;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--check") {
@@ -729,6 +938,11 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--force") {
             force_reinstall = true;
+            continue;
+        }
+        if (arg == "--connections") {
+            if (i + 1 >= argc) fail("--connections needs a number");
+            connections = std::atoi(argv[++i]);
             continue;
         }
         args.emplace_back(arg);
@@ -740,7 +954,9 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: stream_install [--check] [SOURCE] [INSTALL_DIR]\n"
+            std::cout << "Usage: stream_install [--check] [--connections N] [SOURCE] [INSTALL_DIR]\n"
+                      << "--connections N  parallel range connections per part (default 1). Only\n"
+                      << "                 helps when one connection is being throttled.\n"
                       << "--check  report whether the release is newer than what is installed, then\n"
                       << "         exit without downloading; prints UP-TO-DATE or UPDATE-AVAILABLE.\n"
                       << "SOURCE is a GitHub release URL, a manifest URL, or a local game_installer.json.\n"
@@ -986,9 +1202,47 @@ int main(int argc, char* argv[]) {
     }
 
     ResumePoint resume = load_resume(target_path, game_title);
+
+    // A resumed run has already transferred everything before its checkpoint. Seed
+    // the progress counter with that, or the bar restarts at 0% and a resume looks
+    // exactly like a fresh install.
+    uint64_t resume_seed = 0;
     if (resume.valid) {
-        std::cout << "Resuming: part " << resume.part << " from byte " << resume.offset
-                  << std::endl;
+        const std::vector<std::string> all = manifest_parts(manifest);
+        std::vector<uint64_t> sizes;
+        bool sizes_known = true;
+        for (const auto& entry : manifest["archive_parts"]) {
+            const uint64_t size = entry.is_object() ? entry.value("size_bytes", uint64_t {0}) : 0;
+            sizes.push_back(size);
+            if (size == 0) sizes_known = false;
+        }
+        if (sizes_known) {
+            for (int i = 0; i < resume.part && i < static_cast<int>(sizes.size()); ++i) {
+                resume_seed += sizes[static_cast<size_t>(i)];
+            }
+            resume_seed += resume.offset;
+        } else {
+            std::error_code ec;
+            for (const auto& entry :
+                 fs::recursive_directory_iterator(target_path,
+                                                  fs::directory_options::skip_permission_denied,
+                                                  ec)) {
+                const std::string name = entry.path().filename().string();
+                if (name.rfind(".stream-install", 0) == 0) continue;
+                std::error_code size_error;
+                if (entry.is_regular_file(size_error) && !size_error) {
+                    resume_seed += entry.file_size(size_error);
+                }
+            }
+        }
+
+        std::cout << "Resuming: part " << (resume.part + 1) << " of " << all.size() << " at byte "
+                  << resume.offset;
+        if (resume_seed > 0) {
+            std::cout << "  (" << ui::bytes(static_cast<double>(resume_seed))
+                      << " already transferred)";
+        }
+        std::cout << std::endl;
     }
 
     const std::vector<std::string> parts = manifest_parts(manifest);
@@ -1124,7 +1378,7 @@ int main(int argc, char* argv[]) {
     auto ring = std::make_unique<RingBuffer>();
     std::atomic<uint64_t> delivered {0};
     std::atomic<int> current_part {0};
-    std::atomic<uint64_t> downloaded {0};
+    std::atomic<uint64_t> downloaded {resume_seed};
     std::atomic<bool> download_complete {false};
     std::atomic<bool> abort {false};
     std::atomic<bool> pipe_failed {false};
@@ -1207,6 +1461,7 @@ int main(int argc, char* argv[]) {
 
     TarScanner scanner;
     StreamContext ctx {ring.get(), &downloaded, &abort, &scanner};
+    bool range_supported = connections > 1;
     std::string error;
 
     // Checkpoint what tar has certainly consumed, not what has been downloaded:
@@ -1258,7 +1513,28 @@ int main(int argc, char* argv[]) {
         }
 
         bool completed = false;
-        for (int attempt = 1; attempt <= kMaxPartRetries; ++attempt) {
+
+        if (connections > 1 && range_supported) {
+            const uint64_t part_size = remote_size(curl, source.url,
+                                                   source.api_asset ? token : "", source.api_asset);
+            if (part_size > 0) {
+                std::string range_error;
+                const RangeResult result =
+                    stream_part_parallel(source.url, source.api_asset ? token : "",
+                                         source.api_asset, part_size, ctx, connections, range_error);
+                if (result == RangeResult::Ok) {
+                    completed = true;
+                } else if (result == RangeResult::Unsupported) {
+                    range_supported = false;
+                    std::cerr << "\n  this server ignores range requests; continuing on one connection"
+                              << std::endl;
+                } else {
+                    error = range_error;
+                }
+            }
+        }
+
+        for (int attempt = 1; !completed && attempt <= kMaxPartRetries; ++attempt) {
             const uint64_t before = downloaded.load(std::memory_order_relaxed);
 
             const Request request =
@@ -1350,8 +1626,10 @@ int main(int argc, char* argv[]) {
     const uint64_t member_count = manifest.contains("structure") && manifest["structure"].is_array()
                                       ? manifest["structure"].size()
                                       : 0;
+    const uint64_t transferred =
+        expected_bytes > resume_seed ? expected_bytes - resume_seed : 0;
     const std::string rate = elapsed > 0.0
-                                 ? ui::rate(static_cast<double>(expected_bytes) / elapsed)
+                                 ? ui::rate(static_cast<double>(transferred) / elapsed)
                                  : std::string("--");
 
     ui::summary(style,
