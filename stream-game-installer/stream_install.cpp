@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.21.5";
+constexpr const char* kVersion = "5.22.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -915,6 +915,103 @@ RangeResult stream_part_parallel(const std::string& url, const std::string& toke
     return RangeResult::Ok;
 }
 
+// `--status [DIR]`: what is installed, what is applied, and whether a transfer is
+// in flight or was interrupted — the console answer to "where did it get to?".
+int print_install_status(const fs::path& target) {
+    const ui::Style style = ui::detect();
+    std::cout << "\n  " << target.string() << "\n";
+
+    if (!fs::is_directory(target)) {
+        std::cout << "  no such folder\n\n";
+        return 1;
+    }
+
+    json record = json::object();
+    {
+        std::ifstream in(target / ".stream-install.json");
+        if (in) {
+            try { in >> record; } catch (const json::exception&) { record = json::object(); }
+        }
+    }
+
+    if (!record.empty()) {
+        std::cout << "  game      " << record.value("game_title", std::string("unknown")) << "\n";
+        std::cout << "  version   " << record.value("target_version", std::string("unknown")) << "\n";
+        std::string applied;
+        if (record.contains("applied") && record["applied"].is_array()) {
+            for (const auto& entry : record["applied"]) {
+                if (!entry.is_string()) continue;
+                if (!applied.empty()) applied += ", ";
+                applied += entry.get<std::string>();
+            }
+        }
+        std::cout << "  applied   " << (applied.empty() ? "nothing recorded" : applied) << "\n";
+    } else {
+        std::cout << "  no install record in this folder\n";
+    }
+
+    uint64_t bytes = 0;
+    uint64_t files = 0;
+    std::error_code ec;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             target, fs::directory_options::skip_permission_denied, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind(".stream-install", 0) == 0) continue;
+        std::error_code size_error;
+        if (entry.is_regular_file(size_error) && !size_error) {
+            bytes += entry.file_size(size_error);
+            ++files;
+        }
+    }
+    std::cout << "  on disk   " << ui::bytes(static_cast<double>(bytes)) << " in " << files << " files\n";
+
+    uint64_t downloaded = 0;
+    uint64_t total = 0;
+    bool running = false;
+    {
+        std::ifstream progress(target / ".stream-install.progress");
+        std::string line;
+        while (std::getline(progress, line)) {
+            if (line.rfind("downloaded ", 0) == 0) {
+                downloaded = std::strtoull(line.c_str() + 11, nullptr, 10);
+                running = true;
+            } else if (line.rfind("total ", 0) == 0) {
+                total = std::strtoull(line.c_str() + 6, nullptr, 10);
+            }
+        }
+    }
+
+    if (running) {
+        std::cout << "  transfer  in progress — " << ui::bytes(static_cast<double>(downloaded));
+        if (total > 0) {
+            std::cout << " of " << ui::bytes(static_cast<double>(total)) << "  ("
+                      << (downloaded * 100 / total) << "%)";
+        }
+        std::cout << "\n";
+        std::cout << "  watch it  stream_install --ui   (or the CLI's own progress line)\n";
+    } else {
+        int part = -1;
+        uint64_t offset = 0;
+        {
+            std::ifstream state(target / ".stream-install.state");
+            std::string line;
+            while (std::getline(state, line)) {
+                if (line.rfind("part ", 0) == 0) part = std::atoi(line.c_str() + 5);
+                else if (line.rfind("offset ", 0) == 0) offset = std::strtoull(line.c_str() + 7, nullptr, 10);
+            }
+        }
+        if (part >= 0) {
+            std::cout << "  transfer  interrupted at part " << (part + 1) << ", "
+                      << ui::bytes(static_cast<double>(offset)) << " into it\n";
+            std::cout << "  resume    rerun the same install command; it continues from there\n";
+        } else if (!record.empty()) {
+            std::cout << "  transfer  not running\n";
+        }
+    }
+    std::cout << std::endl;
+    return 0;
+}
+
 // ------------------------- Launcher UI -------------------------
 //
 // A local page served from the installer itself: no Electron, no Node, no Python.
@@ -1254,8 +1351,17 @@ void serve_client(int fd, const std::string& method, const std::string& path,
             } catch (const json::exception&) { }
         }
 
+        const fs::path log_path = fs::path(dir) / ".stream-install.log";
         const pid_t pid = fork();
         if (pid == 0) {
+            // The page shows this file as its console: the installer's own output,
+            // including its progress line, rather than a second-hand summary.
+            const int log_fd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            if (log_fd >= 0) {
+                dup2(log_fd, STDOUT_FILENO);
+                dup2(log_fd, STDERR_FILENO);
+                close(log_fd);
+            }
             std::string arg_connections = std::to_string(connections);
             if (force) {
                 execl("/proc/self/exe", "stream_install", "--connections", arg_connections.c_str(),
@@ -1271,6 +1377,8 @@ void serve_client(int fd, const std::string& method, const std::string& path,
             return;
         }
 
+        std::cout << "\n  [launcher] installing " << request.value("tag", std::string()) << " into "
+                  << dir << "\n  [launcher] progress below is the installer's own:" << std::endl;
         state.child = pid;
         state.dir = dir;
         state.tag = request.value("tag", std::string());
@@ -1286,8 +1394,41 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         return;
     }
     if (path == "/api/stop" && method == "POST") {
-        if (state.child > 0) kill(state.child, SIGTERM);
+        if (state.child > 0) {
+            std::cout << "  [launcher] stopping the installer" << std::endl;
+            kill(state.child, SIGTERM);
+        }
         respond_json({{"ok", true}});
+        return;
+    }
+    if (path.rfind("/api/log", 0) == 0) {
+        size_t want = 40;
+        const std::string tail = query_value(path, "tail");
+        if (!tail.empty()) want = std::min<size_t>(400, std::strtoul(tail.c_str(), nullptr, 10));
+
+        json lines = json::array();
+        if (!state.dir.empty()) {
+            std::ifstream in(fs::path(state.dir) / ".stream-install.log");
+            std::string all((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+            for (char& c : all) {
+                if (c == '\r') c = '\n';
+            }
+            std::vector<std::string> parts;
+            std::string current;
+            for (char c : all) {
+                if (c == '\n') {
+                    if (!current.empty()) parts.push_back(current);
+                    current.clear();
+                } else {
+                    current += c;
+                }
+            }
+            if (!current.empty()) parts.push_back(current);
+            const size_t start = parts.size() > want ? parts.size() - want : 0;
+            for (size_t i = start; i < parts.size(); ++i) lines.push_back(parts[i]);
+        }
+        respond_json({{"lines", lines}});
         return;
     }
     if (path == "/api/status") {
@@ -1301,8 +1442,10 @@ void serve_client(int fd, const std::string& method, const std::string& path,
                 state.child = -1;
                 if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
                     state.error = "the installer exited with an error";
+                    std::cout << "  [launcher] the installer exited with an error" << std::endl;
                 } else {
                     state.done = true;
+                    std::cout << "  [launcher] install finished" << std::endl;
                 }
             }
         }
@@ -1471,6 +1614,7 @@ int main(int argc, char* argv[]) {
     bool check_only = false;
     bool force_reinstall = false;
     bool ui_mode = false;
+    bool status_mode = false;
     int ui_port = kDefaultUiPort;
     std::string ui_repo = "Methusan105/Games-and-Programs";
     int connections = 1;
@@ -1482,6 +1626,10 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--force") {
             force_reinstall = true;
+            continue;
+        }
+        if (arg == "--status") {
+            status_mode = true;
             continue;
         }
         if (arg == "--ui") {
@@ -1515,6 +1663,8 @@ int main(int argc, char* argv[]) {
             std::cout << "Usage: stream_install [--ui [--port N] [--repo OWNER/NAME]]\n"
                       << "       stream_install [--check] [--connections N] [SOURCE] [INSTALL_DIR]\n\n"
                       << "With no arguments the launcher window opens in your browser.\n"
+                      << "--status [DIR]   report what is installed there, what is applied, and\n"
+                      << "                 whether a transfer is running or was interrupted\n"
                       << "--ui             serve the launcher on 127.0.0.1 (default)\n"
                       << "--repo OWNER/NAME  repository whose releases are listed\n"
                       << "--connections N  parallel range connections per part (default 1). Only\n"
@@ -1535,6 +1685,10 @@ int main(int argc, char* argv[]) {
     CURL* curl = curl_easy_init();
     if (curl == nullptr) fail("curl initialisation failed");
     base_curl_options(curl);
+
+    if (status_mode) {
+        return print_install_status(fs::absolute(expand_tilde(args.empty() ? "." : args.front())));
+    }
 
     if (ui_mode || args.empty()) {
         return run_launcher_ui(ui_repo, ui_port);

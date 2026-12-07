@@ -77,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.21.5"
+$script:Version = "5.22.0"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -475,6 +475,10 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 .bar.live>div{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.16) 0 9px,transparent 9px 18px);
   animation:stripe 1s linear infinite}
 @keyframes stripe{from{background-position:0 0}to{background-position:25.4px 0}}
+.console{margin-top:10px;background:#0b0e13;color:#c8d3e3;border:1px solid var(--line);border-radius:8px;
+  padding:10px 12px;height:150px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
+@media (prefers-color-scheme:light){.console{background:#0f131a;color:#d7e2f0}}
 .figures{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
 .figures div{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
 .figures span{display:block;font-size:11px;color:var(--dim);letter-spacing:.04em;text-transform:uppercase}
@@ -529,16 +533,9 @@ button.danger{color:var(--bad);border-color:var(--bad)}
       <button id="stop" class="danger" disabled>Stop</button>
     </div>
 
-    <div class="progress">
-      <div class="bar" id="bar"><div id="prog"></div></div>
-      <div class="figures">
-        <div><span>Downloaded</span><b id="f-done">—</b></div>
-        <div><span>Speed</span><b id="f-rate">—</b></div>
-        <div><span>ETA</span><b id="f-eta">—</b></div>
-      </div>
-      <div class="state" id="state">Idle</div>
-      <div class="hint" id="stats"></div>
-    </div>
+    <div class="state" id="state">Idle</div>
+    <div class="hint" id="stats">The installer's own output appears below.</div>
+    <pre id="console" class="console">—</pre>
   </aside>
 </main>
 <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);align-items:center;justify-content:center;z-index:9">
@@ -658,6 +655,7 @@ async function install() {
   const r = await fetch("/api/install", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
   if (!r.ok) { $("state").textContent = r.error || "Could not start"; $("state").className = "state bad"; $("go").disabled = false; $("stop").disabled = true; return; }
   startPolling();
+  refreshConsole();
 }
 
 function startPolling() {
@@ -665,30 +663,29 @@ function startPolling() {
   poll = setInterval(async () => {
     const s = await fetch("/api/status").then(r => r.json()).catch(() => null);
     if (!s) return;
-    const pct = s.total ? Math.min(100, s.bytes * 100 / s.total) : 0;
-    $("prog").style.width = pct.toFixed(1) + "%";
-    $("state").className = "state" + (s.running ? "" : (s.error ? " bad" : (s.done ? " ok" : "")));
-    $("bar").classList.toggle("live", !!s.running);
     if (s.running) {
-      const eta = s.rate > 0 && s.total > s.bytes ? (s.total - s.bytes) / s.rate : 0;
-      const hh = Math.floor(eta / 3600), mm = Math.floor(eta % 3600 / 60), ss = Math.floor(eta % 60);
-      $("state").textContent = `${pct.toFixed(1)}% of ${fmt(s.total)}` + (s.rate > 0 ? "" : "  ·  waiting for data…");
-      $("f-done").textContent = fmt(s.bytes);
-      $("f-rate").textContent = s.rate > 0 ? (s.rate/1e6).toFixed(1) + " MB/s" : "0.0 MB/s";
-      $("f-eta").textContent = eta > 0
-        ? `${hh}:${String(mm).padStart(2,"0")}:${String(ss).padStart(2,"0")}` : "—";
-      $("stats").textContent = s.part ? `part ${s.part}${s.parts ? " of " + s.parts : ""}` : "";
-    } else {
-      $("state").textContent = s.error ? s.error : (s.done ? "Finished" : "Stopped");
-      $("bar").classList.remove("live");
-      $("f-done").textContent = s.bytes ? fmt(s.bytes) : "—";
-      $("f-rate").textContent = "—";
-      $("f-eta").textContent = "—";
-      if (s.done) $("stats").textContent = `${fmt(s.bytes)} written`;
-      refreshGo(); $("stop").disabled = true;
-      clearInterval(poll);
+      $("state").className = "state";
+      $("state").textContent = "Installing…";
+      refreshConsole();
+      return;
     }
-  }, 1000);
+    $("state").className = "state" + (s.error ? " bad" : (s.done ? " ok" : ""));
+    $("state").textContent = s.error ? s.error : (s.done ? "Finished" : "Stopped");
+    refreshConsole();
+    refreshGo();
+    $("stop").disabled = true;
+    clearInterval(poll);
+  }, 2000);
+}
+
+async function refreshConsole() {
+  const r = await fetch("/api/log?tail=60").then(r => r.json()).catch(() => null);
+  if (!r || !r.lines) return;
+  const el = $("console");
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+  el.textContent = r.lines.slice(-24).join("
+") || "—";
+  if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
 async function stop() {
