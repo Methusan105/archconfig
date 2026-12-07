@@ -103,8 +103,8 @@ button.danger{color:var(--bad);border-color:var(--bad)}
       <button id="stop" class="danger" disabled>Stop</button>
     </div>
 
-    <div class="state" id="state">Idle</div>
-    <div class="hint" id="stats">The installer's own output appears below.</div>
+    <div class="hint" style="margin-top:12px">Live progress, speed and ETA are in the console below.</div>
+    <div class="state bad" id="state" style="display:none"></div>
   </aside>
   <section class="console-col">
     <div class="console-head"><span>Console</span><span class="hint" id="console-hint">installer output, live</span></div>
@@ -187,9 +187,9 @@ async function browse() {
   // Native chooser when the OS has one; the in-page browser otherwise. The
   // backend says whether a picker actually ran, so cancelling it does not pop a
   // second dialog.
-  $("state").textContent = "Choosing a folder…";
+
   const r = await fetch("/api/pick-folder", {method:"POST"}).then(r => r.json()).catch(() => ({}));
-  $("state").textContent = "Idle";
+
   if (r.available) {
     if (r.path) { $("dir").value = r.path; updateSpace(); }
     return;
@@ -227,7 +227,12 @@ async function install() {
   $("go").disabled = true; $("stop").disabled = false; $("pause").disabled = false;
   $("pause").textContent = "Pause";
   const r = await fetch("/api/install", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
-  if (!r.ok) { $("state").textContent = r.error || "Could not start"; $("state").className = "state bad"; $("go").disabled = false; $("stop").disabled = true; return; }
+  if (!r.ok) {
+    $("state").style.display = "block";
+    $("state").textContent = r.error || "Could not start";
+    $("go").disabled = false; $("stop").disabled = true; $("pause").disabled = true;
+    return;
+  }
   startPolling();
   refreshConsole();
 }
@@ -242,13 +247,16 @@ function startPolling() {
       paused = !!s.paused;
       $("pause").textContent = paused ? "Resume" : "Pause";
       $("pause").disabled = false;
-      $("state").className = "state";
-      $("state").textContent = paused ? "Paused" : "Installing…";
+      $("state").style.display = "none";
       refreshConsole();
       return;
     }
-    $("state").className = "state" + (s.error ? " bad" : (s.done ? " ok" : ""));
-    $("state").textContent = s.error ? s.error : (s.done ? "Finished" : "Stopped");
+    if (s.error) {
+      $("state").style.display = "block";
+      $("state").textContent = s.error;
+    } else {
+      $("state").style.display = "none";
+    }
     refreshConsole();
     refreshGo();
     $("stop").disabled = true;
