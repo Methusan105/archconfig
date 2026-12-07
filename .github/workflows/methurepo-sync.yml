@@ -1,0 +1,83 @@
+name: MethuRepo - Sync Database
+
+# Regenerates methurepos.db from the packages attached to the 'mr' release.
+#
+# This replaces the old "add packages" and "remove packages" workflows: they
+# were the same reconciliation in two directions, and both hand-maintained the
+# difference between the database and the release assets. A database rebuilt
+# from the assets cannot drift from them, so the diff logic is gone.
+#
+# This downloads every package in the release (several GB), so it is the repair
+# tool for when the database is suspect. The routine path is build-package.yml,
+# which adds the package it just built and uploads the database with it.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed github-cli pacman-contrib
+
+      - name: Download the release packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p /tmp/pkgs
+
+          gh release view mr --repo "${{ github.repository }}" --json assets \
+            --jq '.assets[].name' | grep '\.pkg\.tar\.zst$' > /tmp/assets.txt || true
+
+          COUNT=$(wc -l < /tmp/assets.txt)
+          echo "packages attached to the release: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::release 'mr' has no package assets"
+            exit 1
+          fi
+
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            gh release download mr --repo "${{ github.repository }}" \
+              --pattern "$asset" --dir /tmp/pkgs --clobber
+          done < /tmp/assets.txt
+
+      - name: Rebuild the database from those packages
+        run: |
+          set -Eeuo pipefail
+
+          cd /tmp/pkgs
+          rm -f methurepos.db methurepos.db.tar.gz
+
+          shopt -s nullglob
+          pkgs=( *.pkg.tar.zst )
+          echo "adding ${#pkgs[@]} packages to a fresh database"
+
+          # --prevent-downgrade because a superseded package is still attached
+          # to the release (stream-game-installer ships 5.0.3 and 5.4.0), and glob
+          # order must not decide which version the database ends up with.
+          # --remove deletes the files once they are in the database; these are
+          # temporary downloads, so nothing else needs them.
+          repo-add -q -p --remove methurepos.db.tar.gz "${pkgs[@]}"
+          cp -f methurepos.db.tar.gz methurepos.db
+
+          echo "database entries: $(tar -tzf methurepos.db.tar.gz | grep -c '/desc$')"
+
+      - name: Upload the database
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+
+          gh release upload mr \
+            /tmp/pkgs/methurepos.db /tmp/pkgs/methurepos.db.tar.gz \
+            --repo "${{ github.repository }}" --clobber

@@ -1,0 +1,97 @@
+name: Build AUR Package & Update Repo
+
+# Builds one AUR package, attaches it to the 'mr' release and adds it to
+# methurepos.db in the same run. Adding a package used to be two manual
+# workflows; now the database cannot be left behind.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: 'AUR package name (e.g. spotify, ryujinx-canary)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed git sudo github-cli gnupg curl pacman-contrib
+
+      - name: Create the builder user
+        run: |
+          set -Eeuo pipefail
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/10-builder
+
+      - name: Build the package
+        env:
+          PKG: ${{ inputs.package_name }}
+        run: |
+          set -Eeuo pipefail
+
+          if ! printf '%s' "$PKG" | grep -Eq '^[A-Za-z0-9@._+-]+$'; then
+            echo "::error::'$PKG' is not a valid AUR package name"
+            exit 1
+          fi
+
+          cat > /tmp/build.sh <<'SCRIPT'
+          set -Eeuo pipefail
+
+          git clone --depth=1 "https://aur.archlinux.org/${PKG}.git" "${HOME}/${PKG}"
+          cd "${HOME}/${PKG}"
+
+          # Repository-supplied fixups, one file per package, run inside the AUR
+          # checkout so they can edit the PKGBUILD or import a signing key.
+          if [ -f "${WORKSPACE}/patches/${PKG}.sh" ]; then
+            echo "--- applying patches/${PKG}.sh"
+            . "${WORKSPACE}/patches/${PKG}.sh"
+          fi
+
+          makepkg -s --noconfirm
+          SCRIPT
+
+          chmod 755 /tmp/build.sh
+          su builder -c "PKG='$PKG' WORKSPACE='$GITHUB_WORKSPACE' bash /tmp/build.sh"
+
+      - name: Upload the package and refresh the database
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+
+          mapfile -t PKG_FILES < <(find /home/builder -name '*.pkg.tar.zst')
+          if [ ${#PKG_FILES[@]} -eq 0 ]; then
+            echo "::error::makepkg produced no package"
+            exit 1
+          fi
+          printf 'built: %s\n' "${PKG_FILES[@]}"
+
+          gh release upload mr "${PKG_FILES[@]}" \
+            --repo "${{ github.repository }}" --clobber
+
+          # repo-add replaces the entry for a package name that is already in the
+          # database, so adding the new file is the whole update - no remove step,
+          # no stale entry left behind.
+          install -d /tmp/db
+          gh release download mr \
+            --repo "${{ github.repository }}" \
+            --pattern 'methurepos.db*' --dir /tmp/db --clobber || true
+
+          repo-add -q /tmp/db/methurepos.db.tar.gz "${PKG_FILES[@]}"
+          cp -f /tmp/db/methurepos.db.tar.gz /tmp/db/methurepos.db
+
+          gh release upload mr /tmp/db/methurepos.db /tmp/db/methurepos.db.tar.gz \
+            --repo "${{ github.repository }}" --clobber
+
+          echo "methurepos.db updated with ${PKG_FILES[*]##*/}"

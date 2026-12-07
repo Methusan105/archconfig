@@ -14,6 +14,7 @@
     "custom_commands": [],
     "hostname": "archlinux",
     "kernels": [
+        "linux-lts",
         "linux-zen"
     ],
     "locale_config": {
@@ -24,7 +25,11 @@
     },
     "mirror_config": {
         "custom_repositories": [],
-        "custom_servers": [],
+        "custom_servers": [
+            {
+                "url": "https://archive.archlinux.org/repos/2026/11/17/$repo/os/$arch"
+            }
+        ],
         "mirror_regions": {},
         "optional_repositories": []
     },
@@ -44,11 +49,8 @@
         "aria2",
         "ntfs-3g",
         "fastfetch",
-        "gnome-keyring",
-        "epiphany",
         "ffmpeg",
         "libnotify",
-        "glib2",
         "sox",
         "gnome-text-editor",
         "cpupower",
