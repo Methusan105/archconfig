@@ -174,9 +174,12 @@ Notes:
   waiting out a checkpoint timer.
 - `--connections N` splits each part into 8 MiB ranges across N connections,
   claimed from a shared cursor so the faster one does more, with an ordered
-  window of `N + 1` slots in front of tar. Measured on a real release, 20 s
-  samples: 1 → 11.2 MB/s, 2 → 20-24, 3 → 22-29, 4 and 6 → ~18-20. Two is the
-  default; three is the fastest measured, and more than three is slower.
+  window of `2N` slots in front of tar. It defaults to 1, because the
+  measurements do not support more: on one run 1/2/3 connections gave 11.2 /
+  20-24 / 22-29 MB/s, and on the next, minutes later, 18.1 / 9.9 / 4.6. The link
+  varies more than the connection count does. Try `--connections 2` only when a
+  single connection is plainly throttled, and keep it if your own numbers
+  improve over a couple of runs.
 - Sources are checksummed in `PKGBUILD`; run `updpkgsums` after editing any of
   them.
 ### Shipping an update

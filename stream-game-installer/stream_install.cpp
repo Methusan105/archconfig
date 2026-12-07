@@ -38,7 +38,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.16.0";
+constexpr const char* kVersion = "5.17.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -723,7 +723,7 @@ uint64_t remote_size(CURL* curl, const std::string& url, const std::string& toke
 // file order -- tar cannot see bytes out of order, so the window is what bounds how
 // far one connection may run ahead.
 constexpr uint64_t kRangeChunk = 8 * 1024 * 1024;
-constexpr size_t kRangeWindow = 4;
+constexpr size_t kRangeWindow = 12;
 
 enum class RangeResult { Ok, Unsupported, Failed };
 
@@ -761,7 +761,9 @@ RangeResult stream_part_parallel(const std::string& url, const std::string& toke
     if (size <= kRangeChunk * 2) return RangeResult::Unsupported;
 
     const uint64_t chunks = (size + kRangeChunk - 1) / kRangeChunk;
-    const size_t window = std::max<size_t>(2, std::min<size_t>(kRangeWindow, connections + 1));
+    // The window has to absorb the gap between a fast and a slow connection;
+    // too small and the fast one stalls on every chunk the slow one owes.
+    const size_t window = std::min<size_t>(kRangeWindow, std::max<size_t>(4, connections * 2));
 
     std::mutex mutex;
     std::condition_variable wake;
@@ -929,7 +931,7 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> args;
     bool check_only = false;
     bool force_reinstall = false;
-    int connections = 2;
+    int connections = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--check") {
