@@ -70,11 +70,27 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          mapfile -t PKG_FILES < <(find /home/builder -name '*.pkg.tar.zst')
-          if [ ${#PKG_FILES[@]} -eq 0 ]; then
+          mapfile -t RAW_FILES < <(find /home/builder -name '*.pkg.tar.zst')
+          if [ ${#RAW_FILES[@]} -eq 0 ]; then
             echo "::error::makepkg produced no package"
             exit 1
           fi
+
+          # A package with an epoch in its PKGBUILD is written as
+          # spotify-1:1.3.8.620-1-x86_64.pkg.tar.zst, and a GitHub release asset
+          # cannot carry a colon: it is stored as spotify-1.1.3.8.620-1-... . If
+          # the database recorded the colon name, pacman would ask the release for
+          # a file that does not exist and refuse to install the package. Rename
+          # to the name GitHub will actually use, before either happens.
+          PKG_FILES=()
+          for f in "${RAW_FILES[@]}"; do
+            clean="${f//:/\\.}"
+            if [ "$f" != "$clean" ]; then
+              echo "epoch in filename, renaming for the release: $(basename "$f") -> $(basename "$clean")"
+              mv -f "$f" "$clean"
+            fi
+            PKG_FILES+=("$clean")
+          done
           printf 'built: %s\n' "${PKG_FILES[@]}"
 
           gh release upload mr "${PKG_FILES[@]}" \
@@ -89,9 +105,24 @@ jobs:
             --pattern 'methurepos.db*' --dir /tmp/db --clobber || true
 
           repo-add -q /tmp/db/methurepos.db.tar.gz "${PKG_FILES[@]}"
+
+          # repo-add replaces methurepos.db with a symlink to the tarball, so it
+          # has to be removed before the copyable file is written.
+          rm -f /tmp/db/methurepos.db
           cp -f /tmp/db/methurepos.db.tar.gz /tmp/db/methurepos.db
 
           gh release upload mr /tmp/db/methurepos.db /tmp/db/methurepos.db.tar.gz \
             --repo "${{ github.repository }}" --clobber
 
-          echo "methurepos.db updated with ${PKG_FILES[*]##*/}"
+          # The database is only useful if every filename it records is really on
+          # the release. Check the entry we just wrote before calling it done.
+          NAME=$(basename "${PKG_FILES[0]}")
+          gh release view mr --repo "${{ github.repository }}" --json assets \
+            --jq '.assets[].name' > /tmp/assets.txt
+          for f in "${PKG_FILES[@]}"; do
+            if ! grep -qx "$(basename "$f")" /tmp/assets.txt; then
+              echo "::error::$(basename "$f") is recorded in the database but missing from the release"
+              exit 1
+            fi
+          done
+          echo "methurepos.db updated with $NAME"
