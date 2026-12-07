@@ -232,6 +232,24 @@ applies it over whatever is already in the target folder, so the game is never
 reinstalled; running the same update twice is a no-op ("already at v498.592"),
 and `--check` compares the named versions rather than timestamps.
 
+Updates are named after the version they bring, so a release folder reads
+`updatev461.691.001`, `updatev461.691.002`, … plus `updatev461.691.json` (with a
+`game_installer.json` copy so a tag URL still resolves).
+
+### Following a chain
+
+`--next <source>` writes the following update's location into the manifest. After
+a successful install the installer hands over to it and keeps going until a
+manifest has no `next`, so one command walks the whole chain:
+
+```bash
+stream_install https://github.com/OWNER/REPO/releases/tag/FH6 ~/Games/FH6
+# base installed -> next -> v461 -> next -> v479 ... until there is nothing left
+```
+
+Each step records its own `target_version`, and an update that is already
+installed is skipped before downloading anything.
+
 ### Is there an update?
 
 ```bash

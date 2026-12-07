@@ -36,7 +36,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.7.0";
+constexpr const char* kVersion = "5.8.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -1164,6 +1164,34 @@ int main(int argc, char* argv[]) {
     write_install_record(target_path, game_title, manifest.value("created_utc", std::string()),
                          manifest.value("archive_bytes", uint64_t {0}), manifest);
     clear_resume(target_path);
+
+    const std::string next = manifest.value("next", std::string());
+    if (!next.empty()) {
+        std::string following = next;
+        if (!is_url(following)) {
+            if (!api_assets.empty() && api_assets.find(following) != api_assets.end()) {
+                following = api_assets[following].api_url;
+            } else if (!base_url.empty()) {
+                following = base_url + following;
+            } else if (is_url(manifest_url)) {
+                const size_t slash = manifest_url.find_last_of('/');
+                if (slash != std::string::npos) {
+                    following = manifest_url.substr(0, slash + 1) + following;
+                }
+            } else {
+                following = (fs::path(manifest_url).parent_path() / following).string();
+            }
+        }
+
+        std::cout << "\n  next: " << next << std::endl;
+        std::cout << "  continuing with the following update" << std::endl;
+
+        const std::string self = "/proc/self/exe";
+        execl(self.c_str(), self.c_str(), following.c_str(), target_path.c_str(),
+              static_cast<char*>(nullptr));
+        fail("cannot hand over to the next update at " + following);
+    }
+
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
     const uint64_t member_count = manifest.contains("structure") && manifest["structure"].is_array()

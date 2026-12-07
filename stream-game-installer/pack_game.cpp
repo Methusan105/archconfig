@@ -26,7 +26,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.7.0";
+constexpr const char* kVersion = "5.8.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -277,6 +277,7 @@ int main(int argc, char* argv[]) {
     std::string removed_list;
     std::string requires_text;
     std::string target_version;
+    std::string next_source;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -296,6 +297,11 @@ int main(int argc, char* argv[]) {
         if (arg == "--removed") {
             if (i + 1 >= argc) fail("--removed needs a file listing paths to delete");
             removed_list = argv[++i];
+            continue;
+        }
+        if (arg == "--next") {
+            if (i + 1 >= argc) fail("--next needs the source of the following update");
+            next_source = argv[++i];
             continue;
         }
         if (arg == "--target-version") {
@@ -325,7 +331,9 @@ int main(int argc, char* argv[]) {
                       << "--removed F    with --payload, delete every path listed in F on install.\n"
                       << "--requires T   note which build the update expects, shown on install.\n"
                       << "--target-version V  the version this pack brings the game to, recorded\n"
-                      << "                    on install so later updates know what is there.\n";
+                      << "                    on install so later updates know what is there.\n"
+                      << "--next S       source of the update to apply after this one; the\n"
+                      << "                    installer follows it, so one command can walk a chain.\n";
             return 0;
         }
         positional.push_back(arg);
@@ -430,10 +438,28 @@ int main(int argc, char* argv[]) {
         }
 
         const std::string created = utc_timestamp();
-        const fs::path prefix = out_path / kPartPrefix;
+
+        // Update packs carry their version in the filenames: update<ver>.001, .002, ...
+        std::string safe_version;
+        for (char c : target_version) {
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_') {
+                safe_version += c;
+            } else if (!safe_version.empty() && safe_version.back() != '_') {
+                safe_version += '_';
+            }
+        }
+        while (!safe_version.empty() && safe_version.back() == '_') safe_version.pop_back();
+        if (safe_version.empty()) safe_version = "update";
+
+        const std::string part_prefix =
+            payload_mode ? ("update" + safe_version + ".") : std::string(kPartPrefix);
+        const std::string split_options =
+            payload_mode ? "-d -a 3 --numeric-suffixes=1" : "-d -a 4";
+
+        const fs::path prefix = out_path / part_prefix;
         std::string command = "tar -cf - -b 512 --numeric-owner -C " +
-                              shell_quote(game_path.string()) + " . | split -d -a 4 -b " +
-                              part_size + " - " + shell_quote(prefix.string());
+                              shell_quote(game_path.string()) + " . | split " + split_options +
+                              " -b " + part_size + " - " + shell_quote(prefix.string());
 
         Spinner spinner(style, "archiving in " + part_size + " parts");
         spinner.start();
@@ -442,7 +468,7 @@ int main(int argc, char* argv[]) {
         if (archiving != 0) fail("tar/split failed, no usable archive was produced");
 
         uint64_t archive_bytes = 0;
-        const json archive_parts = collect_parts(out_path, kPartPrefix, archive_bytes);
+        const json archive_parts = collect_parts(out_path, part_prefix, archive_bytes);
         if (archive_parts.empty()) fail("no archive parts were produced");
 
         json updates_index = json::array();
@@ -517,6 +543,7 @@ int main(int argc, char* argv[]) {
             {"removed", removed_by_payload},
             {"applies_to", requires_text},
             {"target_version", target_version},
+            {"next", next_source},
             {"game_title", game_title},
             {"created_utc", created},
             {"archive_bytes", archive_bytes},
@@ -526,11 +553,18 @@ int main(int argc, char* argv[]) {
             {"structure", structure},
         };
 
-        const fs::path manifest_path = out_path / "game_installer.json";
+        const fs::path manifest_path =
+            out_path / (payload_mode ? ("update" + safe_version + ".json")
+                                     : std::string("game_installer.json"));
         std::ofstream manifest_out(manifest_path);
         if (!manifest_out) fail("cannot write " + manifest_path.string());
         manifest_out << manifest.dump(2) << std::endl;
         manifest_out.close();
+
+        if (payload_mode) {
+            std::ofstream alias(out_path / "game_installer.json");
+            if (alias) alias << manifest.dump(2) << std::endl;
+        }
 
         ui::summary(style,
                     "Packed into " + std::to_string(archive_parts.size()) + " parts  " +
