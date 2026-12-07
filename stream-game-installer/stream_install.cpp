@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -36,11 +38,11 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.14.0";
+constexpr const char* kVersion = "5.15.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
-constexpr size_t kRingCapacity = 256;
-constexpr int kSocketBufferSize = 32 * 1024 * 1024;
+constexpr size_t kRingCapacity = 64;
+constexpr int kSocketBufferSize = 8 * 1024 * 1024;
 constexpr int kMaxPartRetries = 5;
 
 void on_interrupt(int) {
@@ -618,28 +620,86 @@ bool restore_symlinks(const json& manifest, const fs::path& target, std::string&
 
 // Resolves a manifest's `next` and replaces this process with it, so a chain walks
 // itself with no state carried between steps.
+
+std::string resolve_source(const std::string& name, const std::string& base_url,
+                           const std::map<std::string, GitHubAsset>& api_assets,
+                           const std::string& manifest_url) {
+    if (is_url(name)) return name;
+
+    const auto asset = api_assets.find(name);
+    if (asset != api_assets.end()) return asset->second.api_url;
+    if (!base_url.empty()) return base_url + name;
+
+    if (is_url(manifest_url)) {
+        const size_t slash = manifest_url.find_last_of('/');
+        if (slash != std::string::npos) return manifest_url.substr(0, slash + 1) + name;
+        return name;
+    }
+    return (fs::path(manifest_url).parent_path() / name).string();
+}
+
+struct ChainStep {
+    std::string version;
+    uint64_t bytes = 0;
+    bool applied = false;
+};
+
+// Walks `next` before anything is downloaded, so the user can be told what the
+// release will do instead of discovering it update by update.
+std::vector<ChainStep> preview_chain(CURL* curl, const json& first, const std::string& base_url,
+                                     const std::map<std::string, GitHubAsset>& api_assets,
+                                     const std::string& manifest_url, const std::string& token,
+                                     const json& record) {
+    std::vector<ChainStep> steps;
+    std::set<std::string> already;
+    if (record.contains("applied") && record["applied"].is_array()) {
+        for (const auto& done : record["applied"]) {
+            if (done.is_string()) already.insert(done.get<std::string>());
+        }
+    }
+    const std::string installed = record.value("target_version", std::string());
+    if (!installed.empty()) already.insert(installed);
+
+    json current = first;
+    std::string origin = manifest_url;
+    for (int hop = 0; hop < 12; ++hop) {
+        const std::string next = current.value("next", std::string());
+        if (next.empty()) break;
+
+        const std::string location = resolve_source(next, base_url, api_assets, origin);
+        if (!is_url(location)) {
+            std::ifstream in(location);
+            if (!in) break;
+            json following;
+            try { in >> following; } catch (const json::exception&) { break; }
+            current = following;
+            origin = location;
+        } else {
+            std::string text;
+            const long status = fetch_text(curl, github_request(location, token, false), text);
+            if (status != 200) break;
+            json following;
+            try { following = json::parse(text); } catch (const json::exception&) { break; }
+            current = following;
+            origin = location;
+        }
+
+        ChainStep step;
+        step.version = current.value("target_version", fs::path(next).stem().string());
+        step.bytes = current.value("archive_bytes", uint64_t {0});
+        step.applied = already.find(step.version) != already.end();
+        steps.push_back(std::move(step));
+    }
+    return steps;
+}
+
 [[noreturn]] void follow_next(const json& manifest, const std::string& base_url,
                               const std::map<std::string, GitHubAsset>& api_assets,
                               const std::string& manifest_url, const fs::path& target_path) {
     const std::string next = manifest.value("next", std::string());
     if (next.empty()) fail("follow_next called without a next");
 
-    std::string following = next;
-    if (!is_url(following)) {
-        const auto asset = api_assets.find(following);
-        if (asset != api_assets.end()) {
-            following = asset->second.api_url;
-        } else if (!base_url.empty()) {
-            following = base_url + following;
-        } else if (is_url(manifest_url)) {
-            const size_t slash = manifest_url.find_last_of('/');
-            if (slash != std::string::npos) {
-                following = manifest_url.substr(0, slash + 1) + following;
-            }
-        } else {
-            following = (fs::path(manifest_url).parent_path() / following).string();
-        }
-    }
+    const std::string following = resolve_source(next, base_url, api_assets, manifest_url);
 
     if (following == manifest_url) fail("manifest points at itself as the next update");
 
@@ -981,6 +1041,31 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        if (!manifest.value("next", std::string()).empty()) {
+            const auto chain =
+                preview_chain(curl, manifest, base_url, api_assets, manifest_url, token, record);
+            if (!chain.empty()) {
+                std::cout << "\n  this release carries updates:\n";
+                uint64_t pending = 0;
+                for (const auto& step : chain) {
+                    std::cout << "    " << step.version;
+                    if (step.bytes > 0) std::cout << "  " << ui::bytes(static_cast<double>(step.bytes));
+                    if (step.applied) {
+                        std::cout << "  (already applied)";
+                    } else {
+                        pending += step.bytes;
+                    }
+                    std::cout << "\n";
+                }
+                if (pending > 0) {
+                    std::cout << "  they will be applied automatically after the base  ("
+                              << ui::bytes(static_cast<double>(pending)) << " more)\n";
+                } else {
+                    std::cout << "  all of them are already applied\n";
+                }
+            }
+        }
+
         if (step_applied && !target_version.empty()) {
             if (!manifest.value("next", std::string()).empty()) {
                 std::cout << "  already at " << target_version << "; looking for the next update"
@@ -1127,14 +1212,18 @@ int main(int argc, char* argv[]) {
     // Checkpoint what tar has certainly consumed, not what has been downloaded:
     // bytes still in the ring or the pipe are not on disk yet, so the recorded
     // offset is deliberately behind and the resumed stream re-syncs forward.
+    std::mutex checkpoint_mutex;
+    std::condition_variable checkpoint_wake;
     std::atomic<bool> checkpointing {true};
     std::thread checkpointer([&] {
+        std::unique_lock<std::mutex> lock(checkpoint_mutex);
         while (checkpointing.load(std::memory_order_acquire)) {
+            checkpoint_wake.wait_for(lock, std::chrono::seconds(2));
+            if (!checkpointing.load(std::memory_order_acquire)) break;
             if (scanner.have()) {
                 save_resume(target_path, game_title,
                             current_part.load(std::memory_order_relaxed), scanner.last_header());
             }
-            std::this_thread::sleep_for(std::chrono::seconds(2));
         }
     });
 
@@ -1218,6 +1307,7 @@ int main(int argc, char* argv[]) {
     pipe_writer.join();
 
     checkpointing.store(false, std::memory_order_release);
+    checkpoint_wake.notify_all();
     checkpointer.join();
 
     tracking.store(false, std::memory_order_release);

@@ -168,6 +168,9 @@ Notes:
   with a bearer token, so the API is the only path that works for them.
 - The speed numbers come from the archive bytes received, not from the final
   unpacked size.
+- Peak memory is about 42 MB: a 32 MiB stream buffer, an 8 MiB socket buffer and
+  the process itself. A run ends when the last byte is extracted rather than
+  waiting out a checkpoint timer.
 - Sources are checksummed in `PKGBUILD`; run `updpkgsums` after editing any of
   them.
 ### Shipping an update
@@ -251,6 +254,17 @@ Updates are named after the version they bring, so a release folder reads
 `game_installer.json` copy so a tag URL still resolves).
 
 ### Following a chain
+
+Before anything is downloaded the installer walks the chain and says what it
+found — each version, its size, and whether that step is already applied:
+
+```
+  this release carries updates:
+    v461.691  11.35 GiB  (already applied)
+    v479.874  12.22 GiB
+    v498.592  13.58 GiB
+  they will be applied automatically after the base  (25.80 GiB more)
+```
 
 `--link <previous manifest.json>` registers the update in the manifest it
 follows, so packing is all you do: pack the base, then each update with
