@@ -77,17 +77,31 @@ main() {
   case "$choice" in
     1) run_tool pack_game ;;
     2)
-      printf '  %sPrevious manifests%s (game_installer.json of each version to patch from,\n' "$dim" "$reset"
-      printf '  %sseparate several with spaces)%s: ' "$dim" "$reset"
-      read -r -a bases
+      printf '  %sPack%s 1) a folder of changed files (no base needed)  2) from previous manifests\n' "$dim" "$reset"
+      printf '  %schoose%s [1/2] ' "$dim" "$reset"
+      read -r how
       local args=()
-      for base in "${bases[@]}"; do
-        [[ -n "$base" ]] && args+=(--update-from "$base")
-      done
-      if (( ${#args[@]} == 0 )); then
-        printf '  %snothing to patch from%s\n' "$red" "$reset" >&2
-        return 1
+
+      if [[ "$how" != "2" ]]; then
+        printf '  %sVersion this update brings%s (e.g. v498.592 (B26910878), blank to skip): ' "$dim" "$reset"
+        read -r version
+        printf '  %sFile listing paths to delete%s (blank for none): ' "$dim" "$reset"
+        read -r removals
+        args+=(--payload)
+        [[ -n "$version" ]] && args+=(--target-version "$version")
+        [[ -n "$removals" ]] && args+=(--removed "$removals")
+      else
+        printf '  %sPrevious manifests%s (game_installer.json per version, separated by spaces): ' "$dim" "$reset"
+        read -r -a bases
+        for base in "${bases[@]}"; do
+          [[ -n "$base" ]] && args+=(--update-from "$base")
+        done
+        if (( ${#args[@]} == 0 )); then
+          printf '  %snothing to patch from%s\n' "$red" "$reset" >&2
+          return 1
+        fi
       fi
+
       run_tool pack_game "${args[@]}"
       ;;
     3)

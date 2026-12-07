@@ -215,6 +215,23 @@ that a delta carries whole changed files rather than byte-level diffs, so a 2 GB
 changed bundle costs 2 GB, where the vendor's binary patch might be 500 MB. In
 exchange it is one download, resumable, and verifiable against the manifest.
 
+### If the vendor update is just files
+
+Then no base manifest is needed at all — pack the update folder itself:
+
+```bash
+pack_game --payload --target-version "v498.592 (B26910878)" \
+          --removed delete-these.txt --requires "any v461+ build" \
+          ~/Downloads/fh6-update ~/Games/fh6-update-pack
+```
+
+Everything in that folder ships as the patch. `--removed` is a text file of paths
+to delete on install, `--requires` is a note shown on install, and
+`--target-version` is what the install records as its new version. The installer
+applies it over whatever is already in the target folder, so the game is never
+reinstalled; running the same update twice is a no-op ("already at v498.592"),
+and `--check` compares the named versions rather than timestamps.
+
 ### Is there an update?
 
 ```bash

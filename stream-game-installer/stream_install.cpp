@@ -36,7 +36,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.6.0";
+constexpr const char* kVersion = "5.7.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -548,6 +548,7 @@ void write_install_record(const fs::path& target, const std::string& title,
                           const json& manifest) {
     const json record = {
         {"game_title", title},
+        {"target_version", manifest.value("target_version", std::string())},
         {"created_utc", created},
         {"base_id", manifest.contains("structure") ? structure_id(manifest["structure"])
                                                    : std::string("")},
@@ -760,6 +761,25 @@ int main(int argc, char* argv[]) {
                       << "; cannot tell which version is installed" << std::endl;
             return 3;
         }
+        const std::string installed_version = record.value("target_version", std::string());
+        const std::string released_version = manifest.value("target_version", std::string());
+
+        // A named version is the authority when both sides have one; two packs made
+        // in the same second share a timestamp, which is not the same as being equal.
+        if (!installed_version.empty() && !released_version.empty()) {
+            if (installed_version == released_version) {
+                std::cout << "  UP-TO-DATE " << installed_version << std::endl;
+                return 0;
+            }
+            std::cout << "  UPDATE-AVAILABLE installed " << installed_version << " -> released "
+                      << released_version << std::endl;
+            const std::string base = manifest.value("update_base", std::string());
+            if (manifest.value("patch", false) && !base.empty() && base != "unknown") {
+                std::cout << "  this release is a patch pack for base " << base << std::endl;
+            }
+            return 1;
+        }
+
         if (installed == remote && !remote.empty()) {
             std::cout << "  UP-TO-DATE " << remote << std::endl;
             return 0;
@@ -871,6 +891,24 @@ int main(int argc, char* argv[]) {
             source.url = (base_dir / part).string();
         }
         sources.push_back(std::move(source));
+    }
+
+    const std::string target_version = manifest.value("target_version", std::string());
+    if (!check_only && !target_version.empty()) {
+        json record = json::object();
+        std::ifstream record_in(target_path / ".stream-install.json");
+        if (record_in) {
+            try { record_in >> record; } catch (const json::exception&) { record = json::object(); }
+        }
+        if (record.value("target_version", std::string()) == target_version) {
+            std::cout << "  already at " << target_version << "; nothing to do" << std::endl;
+            return 0;
+        }
+    }
+
+    const std::string applies_to = manifest.value("applies_to", std::string());
+    if (!applies_to.empty()) {
+        std::cout << "  this update expects: " << applies_to << std::endl;
     }
 
     ui::header(style, game_title,
@@ -1136,7 +1174,9 @@ int main(int argc, char* argv[]) {
                                  : std::string("--");
 
     ui::summary(style,
-                "Installed " + std::to_string(member_count) + " files  " + ui::dot(style) +
+                (target_version.empty() ? std::string() : ("now " + target_version + "  " +
+                                                           ui::dot(style) + "  ")) +
+                    "Installed " + std::to_string(member_count) + " files  " + ui::dot(style) +
                     "  " + ui::bytes(static_cast<double>(expected_bytes)) + "  in  " +
                     ui::duration(elapsed) + "  (" + rate + ")",
                 target_path.string());

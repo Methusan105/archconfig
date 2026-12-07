@@ -26,7 +26,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.6.0";
+constexpr const char* kVersion = "5.7.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -273,6 +273,10 @@ json collect_parts(const fs::path& out_path, const std::string& prefix, uint64_t
 int main(int argc, char* argv[]) {
     std::vector<std::string> update_bases;
     std::vector<std::string> positional;
+    bool payload_mode = false;
+    std::string removed_list;
+    std::string requires_text;
+    std::string target_version;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -283,6 +287,25 @@ int main(int argc, char* argv[]) {
         }
         if (arg.rfind("--update-from=", 0) == 0) {
             update_bases.push_back(arg.substr(std::strlen("--update-from=")));
+            continue;
+        }
+        if (arg == "--payload") {
+            payload_mode = true;
+            continue;
+        }
+        if (arg == "--removed") {
+            if (i + 1 >= argc) fail("--removed needs a file listing paths to delete");
+            removed_list = argv[++i];
+            continue;
+        }
+        if (arg == "--target-version") {
+            if (i + 1 >= argc) fail("--target-version needs the version this update brings");
+            target_version = argv[++i];
+            continue;
+        }
+        if (arg == "--requires") {
+            if (i + 1 >= argc) fail("--requires needs a description of the base version");
+            requires_text = argv[++i];
             continue;
         }
         if (arg == "--version") {
@@ -296,7 +319,13 @@ int main(int argc, char* argv[]) {
                       << "               changed or appeared, plus a list of files to delete. Repeat\n"
                       << "               it once per base version and the run emits one patch each;\n"
                       << "               the main manifest indexes them so the installer can pick\n"
-                      << "               the patch matching what a machine already has.\n";
+                      << "               the patch matching what a machine already has.\n"
+                      << "--payload      pack GAME_DIR as a standalone update: everything in it is\n"
+                      << "               shipped as the patch, no base manifest needed.\n"
+                      << "--removed F    with --payload, delete every path listed in F on install.\n"
+                      << "--requires T   note which build the update expects, shown on install.\n"
+                      << "--target-version V  the version this pack brings the game to, recorded\n"
+                      << "                    on install so later updates know what is there.\n";
             return 0;
         }
         positional.push_back(arg);
@@ -469,11 +498,25 @@ int main(int argc, char* argv[]) {
                       << patch_bytes << " bytes\n";
         }
 
+        json removed_by_payload = json::array();
+        if (!removed_list.empty()) {
+            std::ifstream list(expand_tilde(removed_list));
+            if (!list) fail("cannot read " + removed_list);
+            std::string line;
+            while (std::getline(list, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                if (line.empty() || line[0] == '#') continue;
+                removed_by_payload.push_back(line);
+            }
+        }
+
         const json manifest = {
             {"format", 4},
-            {"patch", false},
+            {"patch", payload_mode},
             {"updates", updates_index},
-            {"removed", json::array()},
+            {"removed", removed_by_payload},
+            {"applies_to", requires_text},
+            {"target_version", target_version},
             {"game_title", game_title},
             {"created_utc", created},
             {"archive_bytes", archive_bytes},
