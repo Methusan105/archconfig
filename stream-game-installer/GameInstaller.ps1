@@ -77,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.21.2"
+$script:Version = "5.21.3"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -470,8 +470,16 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#04121c
 button.primary:disabled{opacity:.45;cursor:not-allowed}
 button.danger{color:var(--bad);border-color:var(--bad)}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
-.bar{height:8px;border-radius:99px;background:var(--panel2);overflow:hidden;margin-top:8px}
-.bar>div{height:100%;width:0;background:var(--accent);transition:width .3s}
+.bar{height:14px;border-radius:99px;background:var(--panel2);overflow:hidden;margin-top:10px;border:1px solid var(--line)}
+.bar>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 60%,#fff));
+  transition:width .35s ease;background-size:24px 24px}
+.bar.live>div{animation:stripe 1s linear infinite;
+  background-image:linear-gradient(45deg,rgba(255,255,255,.22) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.22) 50%,rgba(255,255,255,.22) 75%,transparent 75%,transparent)}
+@keyframes stripe{from{background-position:0 0}to{background-position:24px 0}}
+.figures{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
+.figures div{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
+.figures span{display:block;font-size:11px;color:var(--dim);letter-spacing:.04em;text-transform:uppercase}
+.figures b{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;font-weight:600}
 .state{margin-top:10px;font-size:13px;color:var(--dim);min-height:20px}
 .state.ok{color:var(--ok)}.state.bad{color:var(--bad)}
 .hint{font-size:12px;color:var(--dim);margin-top:6px}
@@ -522,9 +530,16 @@ button.danger{color:var(--bad);border-color:var(--bad)}
       <button id="stop" class="danger" disabled>Stop</button>
     </div>
 
-    <div class="bar"><div id="prog"></div></div>
-    <div class="state" id="state">Idle</div>
-    <div class="hint mono" id="stats"></div>
+    <div class="progress">
+      <div class="bar" id="bar"><div id="prog"></div></div>
+      <div class="figures">
+        <div><span>Downloaded</span><b id="f-done">—</b></div>
+        <div><span>Speed</span><b id="f-rate">—</b></div>
+        <div><span>ETA</span><b id="f-eta">—</b></div>
+      </div>
+      <div class="state" id="state">Idle</div>
+      <div class="hint" id="stats"></div>
+    </div>
   </aside>
 </main>
 <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);align-items:center;justify-content:center;z-index:9">
@@ -654,16 +669,22 @@ function startPolling() {
     const pct = s.total ? Math.min(100, s.bytes * 100 / s.total) : 0;
     $("prog").style.width = pct.toFixed(1) + "%";
     $("state").className = "state" + (s.running ? "" : (s.error ? " bad" : (s.done ? " ok" : "")));
+    $("bar").classList.toggle("live", !!s.running);
     if (s.running) {
       const eta = s.rate > 0 && s.total > s.bytes ? (s.total - s.bytes) / s.rate : 0;
       const hh = Math.floor(eta / 3600), mm = Math.floor(eta % 3600 / 60), ss = Math.floor(eta % 60);
-      const etaText = eta > 0 ? `${hh}:${String(mm).padStart(2,"0")}:${String(ss).padStart(2,"0")}` : "--:--";
-      $("state").textContent = `${pct.toFixed(1)}%`;
-      $("stats").textContent =
-        `${fmt(s.bytes)} / ${fmt(s.total)}   ${(s.rate/1e6).toFixed(1)} MB/s   ETA ${etaText}` +
-        (s.part ? `   part ${s.part}` : "");
+      $("state").textContent = `${pct.toFixed(1)}% of ${fmt(s.total)}`;
+      $("f-done").textContent = fmt(s.bytes);
+      $("f-rate").textContent = s.rate > 0 ? (s.rate/1e6).toFixed(1) + " MB/s" : "—";
+      $("f-eta").textContent = eta > 0
+        ? `${hh}:${String(mm).padStart(2,"0")}:${String(ss).padStart(2,"0")}` : "—";
+      $("stats").textContent = s.part ? `part ${s.part}${s.parts ? " of " + s.parts : ""}` : "";
     } else {
       $("state").textContent = s.error ? s.error : (s.done ? "Finished" : "Stopped");
+      $("bar").classList.remove("live");
+      $("f-done").textContent = s.bytes ? fmt(s.bytes) : "—";
+      $("f-rate").textContent = "—";
+      $("f-eta").textContent = "—";
       if (s.done) $("stats").textContent = `${fmt(s.bytes)} written`;
       refreshGo(); $("stop").disabled = true;
       clearInterval(poll);

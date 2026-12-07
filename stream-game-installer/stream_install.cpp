@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.21.2";
+constexpr const char* kVersion = "5.21.3";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1276,7 +1276,9 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         state.tag = request.value("tag", std::string());
         state.total = total;
         state.rate = 0;
-        state.last_bytes = 0;
+        // Seed with what is already on disk: on a resumed install the first delta
+        // would otherwise be the whole existing tree divided by one second.
+        state.last_bytes = directory_bytes(dir);
         state.last_sample = std::chrono::steady_clock::now();
         state.error.clear();
         state.done = false;
@@ -1309,10 +1311,15 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         const auto now = std::chrono::steady_clock::now();
         const double elapsed = std::chrono::duration<double>(now - state.last_sample).count();
         if (running && elapsed > 0.5) {
-            const double instant = static_cast<double>(bytes - state.last_bytes) / elapsed;
-            state.rate = state.rate <= 0 ? instant : state.rate * 0.6 + instant * 0.4;
-            state.last_bytes = bytes;
-            state.last_sample = now;
+            const long long delta = static_cast<long long>(bytes) - static_cast<long long>(state.last_bytes);
+            const double instant = static_cast<double>(delta) / elapsed;
+            // 5 GB/s is not a download, it is a measurement artefact (a resumed tree,
+            // a directory being rewritten). Ignore it rather than print nonsense.
+            if (delta >= 0 && instant < 5e9) {
+                state.rate = state.rate <= 0 ? instant : state.rate * 0.6 + instant * 0.4;
+                state.last_bytes = bytes;
+                state.last_sample = now;
+            }
         }
 
         int part = 0;
