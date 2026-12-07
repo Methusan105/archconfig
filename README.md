@@ -242,6 +242,9 @@ Updates are named after the version they bring, so a release folder reads
 follows, so packing is all you do: pack the base, then each update with
 `--link` pointing at the previous manifest, and the chain builds itself.
 
+Already have an update packed? `--link-only updatev461.691.json --link base/game_installer.json`
+registers it without repacking anything.
+
 `--next <source>` writes the following update's location into the manifest. After
 a successful install the installer hands over to it and keeps going until a
 manifest has no `next`, so one command walks the whole chain:

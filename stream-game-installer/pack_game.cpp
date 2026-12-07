@@ -26,7 +26,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.9.0";
+constexpr const char* kVersion = "5.10.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -279,6 +279,7 @@ int main(int argc, char* argv[]) {
     std::string target_version;
     std::string next_source;
     std::vector<std::string> link_manifests;
+    std::string link_only_manifest;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -303,6 +304,11 @@ int main(int argc, char* argv[]) {
         if (arg == "--next") {
             if (i + 1 >= argc) fail("--next needs the source of the following update");
             next_source = argv[++i];
+            continue;
+        }
+        if (arg == "--link-only") {
+            if (i + 1 >= argc) fail("--link-only needs the manifest to register");
+            link_only_manifest = argv[++i];
             continue;
         }
         if (arg == "--link") {
@@ -341,13 +347,46 @@ int main(int argc, char* argv[]) {
                       << "--next S       source of the update to apply after this one; the\n"
                       << "                    installer follows it, so one command can walk a chain.\n"
                       << "--link P       write this update into P's \"next\" field, so packing an\n"
-                      << "                    update registers it in the manifest it follows.\n";
+                      << "                    update registers it in the manifest it follows.\n"
+                      << "--link-only M  skip packing: just register manifest M in the --link\n"
+                      << "                    target, for updates that are already packed.\n";
             return 0;
         }
         positional.push_back(arg);
     }
 
     try {
+        if (!link_only_manifest.empty()) {
+            const fs::path update = fs::absolute(expand_tilde(link_only_manifest));
+            json update_manifest;
+            {
+                std::ifstream in(update);
+                if (!in) fail("cannot read " + update.string());
+                try { in >> update_manifest; } catch (const json::exception& error) {
+                    fail("not valid JSON: " + std::string(error.what()));
+                }
+            }
+            if (link_manifests.empty()) fail("--link-only needs at least one --link target");
+            for (const std::string& previous_path : link_manifests) {
+                const fs::path previous_file = fs::absolute(expand_tilde(previous_path));
+                json previous;
+                {
+                    std::ifstream in(previous_file);
+                    if (!in) fail("cannot read " + previous_file.string());
+                    try { in >> previous; } catch (const json::exception& error) {
+                        fail("not valid JSON: " + std::string(error.what()));
+                    }
+                }
+                previous["next"] = update.filename().string();
+                std::ofstream out(previous_file);
+                if (!out) fail("cannot write " + previous_file.string());
+                out << previous.dump(2) << std::endl;
+                std::cout << "  linked " << previous_file.filename().string() << " -> "
+                          << update.filename().string() << "\n";
+            }
+            return 0;
+        }
+
         std::string game_dir = positional.size() >= 1 ? positional[0] : "";
         std::string output_dir = positional.size() >= 2 ? positional[1] : "";
         int part_size_mb = positional.size() >= 3 ? std::atoi(positional[2].c_str())
