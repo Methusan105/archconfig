@@ -77,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.22.0"
+$script:Version = "5.23.0"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -475,9 +475,13 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 .bar.live>div{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.16) 0 9px,transparent 9px 18px);
   animation:stripe 1s linear infinite}
 @keyframes stripe{from{background-position:0 0}to{background-position:25.4px 0}}
-.console{margin-top:10px;background:#0b0e13;color:#c8d3e3;border:1px solid var(--line);border-radius:8px;
-  padding:10px 12px;height:150px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
-  font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
+.console-col{grid-column:1 / -1}
+.console-head{display:flex;align-items:baseline;gap:10px;margin:0 0 6px;font-size:12px;
+  color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+.console{margin:0;background:#0b0e13;color:#cfdaea;border:1px solid var(--line);border-radius:10px;
+  padding:14px 16px;height:46vh;min-height:180px;resize:vertical;overflow:auto;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.55;
+  white-space:pre-wrap;word-break:break-word;tab-size:4}
 @media (prefers-color-scheme:light){.console{background:#0f131a;color:#d7e2f0}}
 .figures{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
 .figures div{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
@@ -530,13 +534,17 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 
     <div style="margin-top:16px" class="row">
       <button class="primary" id="go" disabled style="flex:1">Install</button>
+      <button id="pause" disabled>Pause</button>
       <button id="stop" class="danger" disabled>Stop</button>
     </div>
 
     <div class="state" id="state">Idle</div>
     <div class="hint" id="stats">The installer's own output appears below.</div>
-    <pre id="console" class="console">—</pre>
   </aside>
+  <section class="console-col">
+    <div class="console-head"><span>Console</span><span class="hint" id="console-hint">installer output, live</span></div>
+    <pre id="console" class="console">—</pre>
+  </section>
 </main>
 <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);align-items:center;justify-content:center;z-index:9">
   <div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(560px,92vw);max-height:80vh;display:flex;flex-direction:column">
@@ -651,7 +659,8 @@ async function install() {
   if (!selected) return;
   const body = {tag: selected.tag, manifest: selected.manifest, dir: $("dir").value.trim(),
                 connections: +$("connections").value, force: $("mode").value === "force"};
-  $("go").disabled = true; $("stop").disabled = false;
+  $("go").disabled = true; $("stop").disabled = false; $("pause").disabled = false;
+  $("pause").textContent = "Pause";
   const r = await fetch("/api/install", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
   if (!r.ok) { $("state").textContent = r.error || "Could not start"; $("state").className = "state bad"; $("go").disabled = false; $("stop").disabled = true; return; }
   startPolling();
@@ -664,8 +673,11 @@ function startPolling() {
     const s = await fetch("/api/status").then(r => r.json()).catch(() => null);
     if (!s) return;
     if (s.running) {
+      paused = !!s.paused;
+      $("pause").textContent = paused ? "Resume" : "Pause";
+      $("pause").disabled = false;
       $("state").className = "state";
-      $("state").textContent = "Installing…";
+      $("state").textContent = paused ? "Paused" : "Installing…";
       refreshConsole();
       return;
     }
@@ -674,6 +686,7 @@ function startPolling() {
     refreshConsole();
     refreshGo();
     $("stop").disabled = true;
+    $("pause").disabled = true;
     clearInterval(poll);
   }, 2000);
 }
@@ -688,12 +701,22 @@ async function refreshConsole() {
   if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
+let paused = false;
+async function togglePause() {
+  const r = await fetch(paused ? "/api/resume" : "/api/pause", {method:"POST"}).then(r => r.json()).catch(() => null);
+  if (!r) return;
+  paused = !!r.paused;
+  $("pause").textContent = paused ? "Resume" : "Pause";
+  $("state").textContent = paused ? "Paused" : "Installing…";
+}
+
 async function stop() {
   await fetch("/api/stop", {method:"POST"});
   $("stop").disabled = true;
 }
 
 fetch("/api/caps").then(r => r.json()).then(c => {
+  if (c.pause === false) { $("pause").style.display = "none"; }
   if (c.connections === false) {
     $("connlabel").style.display = "none";
     $("connections").style.display = "none";
@@ -705,6 +728,7 @@ $("refresh").onclick = load;
 $("browse").onclick = browse;
 $("go").onclick = install;
 $("stop").onclick = stop;
+$("pause").onclick = togglePause;
 $("dir").oninput = () => { refreshGo(); };
 $("dir").onchange = () => { refreshGo(); updateSpace(); };
 load();
@@ -799,7 +823,7 @@ function Invoke-LauncherUi {
                 Send-Response -Stream $stream -Code 200 -Type "text/html; charset=utf-8" -Body $script:LauncherHtml
             }
             elseif ($path -eq "/api/caps") {
-                Send-Json -Stream $stream -Value @{ connections = $false }
+                Send-Json -Stream $stream -Value @{ connections = $false; pause = $false }
             }
             elseif ($path -eq "/api/home") {
                 Send-Json -Stream $stream -Value @{ home = $env:USERPROFILE }

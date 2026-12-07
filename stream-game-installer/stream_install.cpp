@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.22.0";
+constexpr const char* kVersion = "5.23.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1030,6 +1030,7 @@ struct UiState {
     std::chrono::steady_clock::time_point last_sample = std::chrono::steady_clock::now();
     std::string error;
     bool done = false;
+    bool paused = false;
 };
 
 uint64_t directory_bytes(const fs::path& root) {
@@ -1290,7 +1291,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         return;
     }
     if (path == "/api/caps") {
-        respond_json({{"connections", true}, {"port", 0}});
+        respond_json({{"connections", true}, {"pause", true}, {"port", 0}});
         return;
     }
     if (path == "/api/home") {
@@ -1390,7 +1391,17 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         state.last_sample = std::chrono::steady_clock::now();
         state.error.clear();
         state.done = false;
+        state.paused = false;
         respond_json({{"ok", true}});
+        return;
+    }
+    if ((path == "/api/pause" || path == "/api/resume") && method == "POST") {
+        const bool pause = path == "/api/pause";
+        if (state.child > 0) {
+            kill(state.child, pause ? SIGSTOP : SIGCONT);
+            state.paused = pause;
+        }
+        respond_json({{"ok", true}, {"paused", state.paused}});
         return;
     }
     if (path == "/api/stop" && method == "POST") {
@@ -1487,7 +1498,8 @@ void serve_client(int fd, const std::string& method, const std::string& path,
                 if (line.rfind("part ", 0) == 0) part = std::atoi(line.c_str() + 5);
             }
         }
-        respond_json({{"running", running},
+        respond_json({{"paused", state.paused},
+                      {"running", running},
                       {"bytes", bytes},
                       {"total", state.total},
                       {"rate", state.rate},
