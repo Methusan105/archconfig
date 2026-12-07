@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.21.4";
+constexpr const char* kVersion = "5.21.5";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1307,7 +1307,20 @@ void serve_client(int fd, const std::string& method, const std::string& path,
             }
         }
 
-        const uint64_t bytes = state.dir.empty() ? 0 : directory_bytes(state.dir);
+        uint64_t bytes = state.dir.empty() ? 0 : directory_bytes(state.dir);
+        uint64_t published_total = 0;
+        if (!state.dir.empty()) {
+            std::ifstream progress(fs::path(state.dir) / ".stream-install.progress");
+            std::string line;
+            while (std::getline(progress, line)) {
+                if (line.rfind("downloaded ", 0) == 0) {
+                    bytes = std::strtoull(line.c_str() + 11, nullptr, 10);
+                } else if (line.rfind("total ", 0) == 0) {
+                    published_total = std::strtoull(line.c_str() + 6, nullptr, 10);
+                }
+            }
+        }
+        if (published_total > 0) state.total = published_total;
         const auto now = std::chrono::steady_clock::now();
         const double elapsed = std::chrono::duration<double>(now - state.last_sample).count();
         if (running && elapsed > 0.5) {
@@ -1968,6 +1981,7 @@ int main(int argc, char* argv[]) {
     });
 
     ui::Progress progress(style, game_title);
+    const fs::path progress_file = target_path / ".stream-install.progress";
     std::atomic<bool> tracking {true};
     std::thread progress_tracker([&] {
         const auto tick = std::chrono::milliseconds(200);
@@ -1990,6 +2004,17 @@ int main(int argc, char* argv[]) {
             previous_bytes = current;
             previous_time = now;
 
+            // Publish the counters for the launcher before any tty-only gating: the
+            // child's stderr is not a terminal, and reading this file costs one open
+            // where walking a 60 GB tree on every poll cost 1.5 s.
+            {
+                std::ofstream out(progress_file, std::ios::trunc);
+                if (out) {
+                    out << "downloaded " << current << "\n"
+                        << "total " << expected_bytes << "\n";
+                }
+            }
+
             if (expected_bytes == 0 || current == 0) continue;
             if (!style.live &&
                 std::chrono::duration<double>(now - last_print).count() < 10.0) {
@@ -2009,6 +2034,7 @@ int main(int argc, char* argv[]) {
                                 ui::bytes(static_cast<double>(expected_bytes)),
                             ui::rate(smoothed) + "  " + ui::dot(style) + "  ETA " + eta);
         }
+
         progress.finish_line();
     });
 
