@@ -138,7 +138,13 @@ function pick(tag) {
 const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\\\Games\\\\" : (window.HOME_HINT || "~/Games/")) + name.replace(/[\\/:*?"<>|]/g, "");
 
 let mcurrent = "";
-async function browse() { await openDir($("dir").value.trim() || ""); $("modal").style.display = "flex"; }
+async function browse() {
+  // Native chooser when the OS has one; the in-page browser otherwise.
+  const r = await fetch("/api/pick-folder", {method:"POST"}).then(r => r.json()).catch(() => ({}));
+  if (r.path) { $("dir").value = r.path; updateSpace(); return; }
+  await openDir($("dir").value.trim() || "");
+  $("modal").style.display = "flex";
+}
 async function openDir(p) {
   const r = await fetch("/api/ls?path=" + encodeURIComponent(p)).then(r => r.json()).catch(() => null);
   if (!r || r.error) { $("mlist").innerHTML = `<div class="state bad" style="padding:14px">${(r && r.error) || "cannot read that folder"}</div>`; return; }

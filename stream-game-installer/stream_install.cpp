@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.18.0";
+constexpr const char* kVersion = "5.19.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1058,10 +1058,30 @@ json list_folders(const std::string& requested) {
             {"free", free_bytes(target)}};
 }
 
+// Native picker first: zenity/kdialog where present, otherwise the GTK chooser
+// through python3, which is the dialog GNOME (and Nautilus) actually uses. An
+// empty result means "no native picker", and the page falls back to its own
+// folder browser.
 std::string pick_folder_dialog() {
-    for (const char* command : {"zenity --file-selection --directory 2>/dev/null",
-                                "kdialog --getexistingdirectory \"$HOME\" 2>/dev/null"}) {
-        FILE* pipe = popen(command, "r");
+    const char* gtk_script =
+        "import gi, os\n"
+        "gi.require_version('Gtk', '3.0')\n"
+        "from gi.repository import Gtk\n"
+        "d = Gtk.FileChooserDialog(title='Choose a folder', action=Gtk.FileChooserAction.SELECT_FOLDER)\n"
+        "d.add_buttons('Cancel', Gtk.ResponseType.CANCEL, 'Select', Gtk.ResponseType.OK)\n"
+        "d.set_current_folder(os.path.expanduser('~'))\n"
+        "r = d.run()\n"
+        "print(d.get_filename() or '')\n"
+        "d.destroy()\n";
+
+    const std::string commands[] = {
+        "zenity --file-selection --directory 2>/dev/null",
+        "kdialog --getexistingdirectory \"$HOME\" 2>/dev/null",
+        std::string("python3 -c ") + shell_quote(gtk_script) + " 2>/dev/null",
+    };
+
+    for (const std::string& command : commands) {
+        FILE* pipe = popen(command.c_str(), "r");
         if (pipe == nullptr) continue;
         char buffer[4096];
         std::string out;

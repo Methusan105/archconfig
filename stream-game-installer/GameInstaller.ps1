@@ -77,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.18.0"
+$script:Version = "5.19.0"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -782,6 +782,19 @@ function Invoke-LauncherUi {
                     $free = if ($drive) { [uint64]$drive.Free } else { [uint64]0 }
                     Send-Json -Stream $stream -Value @{ path = $resolved; parent = (Split-Path $resolved -Parent); dirs = $dirs; free = $free }
                 }
+            }
+            elseif ($path -eq "/api/pick-folder" -and $method -eq "POST") {
+                $chosen = ""
+                try {
+                    Add-Type -AssemblyName System.Windows.Forms | Out-Null
+                    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+                    $dialog.Description = "Choose a folder for the game"
+                    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                        $chosen = $dialog.SelectedPath
+                    }
+                    $dialog.Dispose()
+                } catch { }
+                Send-Json -Stream $stream -Value @{ path = $chosen }
             }
             elseif ($path -like "/api/space*") {
                 $target = if ($path -match 'path=([^&]*)') { [System.Uri]::UnescapeDataString($Matches[1]) } else { $env:USERPROFILE }
