@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.19.0";
+constexpr const char* kVersion = "5.19.1";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1273,19 +1273,29 @@ int run_launcher_ui(const std::string& repo, int port) {
     if (curl == nullptr) fail("curl initialisation failed");
     base_curl_options(curl);
 
-    const int listener = socket(AF_INET, SOCK_STREAM, 0);
-    if (listener < 0) fail("cannot create a socket");
-    int reuse = 1;
-    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+    int listener = -1;
+    int chosen = port;
+    // Whatever is first in the list may already be taken by an older run or another
+    // app; walk forward rather than making the user find a flag.
+    for (int attempt = 0; attempt < 12 && listener < 0; ++attempt) {
+        chosen = port + attempt;
+        listener = socket(AF_INET, SOCK_STREAM, 0);
+        if (listener < 0) fail("cannot create a socket");
+        int reuse = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
 
-    sockaddr_in address {};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<uint16_t>(port));
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
-        fail("port " + std::to_string(port) + " is busy; pass --port N");
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(static_cast<uint16_t>(chosen));
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+            close(listener);
+            listener = -1;
+        }
     }
+    if (listener < 0) fail("no free port near " + std::to_string(port) + "; pass --port N");
     listen(listener, 16);
+    port = chosen;
 
     const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
     std::cout << "  Stream Game Installer launcher\n  " << url << "\n  Ctrl-C to stop\n" << std::endl;
