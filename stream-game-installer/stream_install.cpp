@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.20.2";
+constexpr const char* kVersion = "5.21.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1061,6 +1061,47 @@ json list_folders(const std::string& requested) {
 // through python3, which is the dialog GNOME (and Nautilus) actually uses. An
 // empty result means "no native picker", and the page falls back to its own
 // folder browser.
+// The GNOME (Files/Nautilus) folder dialog is the XDG portal, not GTK directly.
+// This drives it through the installed python-gobject, then falls back to zenity,
+// kdialog or a plain GTK chooser. `available` tells the page whether a picker
+// really ran, so cancelling one does not open a second.
+const char* kPortalPickerScript = R"PY(
+import os, sys, urllib.parse
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+token = "sgipick%d" % os.getpid()
+sender = bus.get_unique_name()[1:].replace(".", "_")
+request_path = "/org/freedesktop/portal/desktop/request/%s/%s" % (sender, token)
+result = {"path": ""}
+loop = GLib.MainLoop()
+
+def on_response(conn, sender_name, path, iface, signal, params):
+    response, results = params.unpack()
+    uris = results.get("uris", []) if response == 0 else []
+    if uris:
+        result["path"] = urllib.parse.unquote(urllib.parse.urlparse(uris[0]).path)
+    loop.quit()
+
+bus.signal_subscribe("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
+                     "Response", request_path, None, 0, on_response)
+proxy = Gio.DBusProxy.new_sync(bus, Gio.DBusProxyFlags.NONE, None,
+                               "org.freedesktop.portal.Desktop",
+                               "/org/freedesktop/portal/desktop",
+                               "org.freedesktop.portal.FileChooser", None)
+options = {"directory": GLib.Variant("b", True), "handle_token": GLib.Variant("s", token)}
+try:
+    proxy.call_sync("OpenFile", GLib.Variant("(ssa{sv})", ("", "Choose a folder", options)),
+                    Gio.DBusCallFlags.NONE, -1, None)
+except Exception:
+    sys.exit(1)
+GLib.timeout_add_seconds(900, loop.quit)
+loop.run()
+print(result["path"])
+)PY";
+
 bool command_exists(const std::string& name) {
     return std::system(("command -v " + name + " >/dev/null 2>&1").c_str()) == 0;
 }
@@ -1078,12 +1119,24 @@ std::string run_for_path(const std::string& command, bool& ran) {
     return status == 0 ? out : std::string();
 }
 
-// Native picker first: zenity, kdialog, then the GTK chooser GNOME itself uses
-// (through the installed python-gobject). `available` tells the page whether a
-// picker really ran, so a cancel does not trigger the in-page fallback.
 json pick_folder(const std::string& home) {
     bool ran = false;
 
+    if (command_exists("python3")) {
+        std::error_code ec;
+        const fs::path script = fs::temp_directory_path(ec) / (".sgi-portal-" +
+                                                              std::to_string(getpid()) + ".py");
+        if (!ec) {
+            {
+                std::ofstream out(script);
+                if (out) out << kPortalPickerScript;
+            }
+            const std::string path =
+                run_for_path("python3 " + shell_quote(script.string()) + " 2>/dev/null", ran);
+            fs::remove(script, ec);
+            if (ran) return {{"available", true}, {"path", path}};
+        }
+    }
     if (command_exists("zenity")) {
         const std::string path = run_for_path("zenity --file-selection --directory 2>/dev/null", ran);
         if (ran) return {{"available", true}, {"path", path}};

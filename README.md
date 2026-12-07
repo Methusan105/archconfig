@@ -340,9 +340,10 @@ game_installer_launcher        # option 1 is the window
 The same page is served by `GameInstaller.ps1` on Windows (`-Mode ui`, or just
 run the script), so both platforms look identical.
 
-The folder picker is native where the OS has one — `zenity`, `kdialog`, or the
-GTK chooser the GNOME shell itself uses (reached through the installed
-`python-gobject`), and on Windows the system folder dialog. When none of those
+The folder picker is native where the OS has one: on GNOME the XDG desktop
+portal, which is the very dialog Files (Nautilus) opens, driven through the
+installed `python-gobject`; then `zenity`, `kdialog` or a plain GTK chooser; and
+on Windows the system folder dialog. When none of those
 is available the page falls back to its own folder browser, so picking a folder
 never dead-ends.
 
