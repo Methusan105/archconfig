@@ -37,6 +37,7 @@ jobs:
       - name: Build the package
         env:
           PKG: ${{ inputs.package_name }}
+        shell: bash
         run: |
           set -Eeuo pipefail
 
@@ -67,6 +68,7 @@ jobs:
       - name: Upload the package and refresh the database
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
           set -Eeuo pipefail
 
@@ -84,7 +86,7 @@ jobs:
           # to the name GitHub will actually use, before either happens.
           PKG_FILES=()
           for f in "${RAW_FILES[@]}"; do
-            clean="${f//:/\\.}"
+            clean="$(printf '%s' "$f" | tr ':' '.')"
             if [ "$f" != "$clean" ]; then
               echo "epoch in filename, renaming for the release: $(basename "$f") -> $(basename "$clean")"
               mv -f "$f" "$clean"
