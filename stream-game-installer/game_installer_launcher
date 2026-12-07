@@ -66,8 +66,10 @@ main() {
   if [[ -z "$choice" ]]; then
     banner
     printf '  %s1%s  Pack a game folder into split parts\n' "$cyan" "$reset"
-    printf '  %s2%s  Install by streaming %s resumable\n' "$cyan" "$reset" "$dot"
-    printf '\n  %sChoose%s [1/2] ' "$dim" "$reset"
+    printf '  %s2%s  Pack an update %s one patch per base version\n' "$cyan" "$reset" "$dot"
+    printf '  %s3%s  Install or update by streaming\n' "$cyan" "$reset"
+    printf '  %s4%s  Check whether a game has an update\n' "$cyan" "$reset"
+    printf '\n  %sChoose%s [1-4] ' "$dim" "$reset"
     read -r choice
     echo
   fi
@@ -75,11 +77,41 @@ main() {
   case "$choice" in
     1) run_tool pack_game ;;
     2)
+      printf '  %sPrevious manifests%s (game_installer.json of each version to patch from,\n' "$dim" "$reset"
+      printf '  %sseparate several with spaces)%s: ' "$dim" "$reset"
+      read -r -a bases
+      local args=()
+      for base in "${bases[@]}"; do
+        [[ -n "$base" ]] && args+=(--update-from "$base")
+      done
+      if (( ${#args[@]} == 0 )); then
+        printf '  %snothing to patch from%s\n' "$red" "$reset" >&2
+        return 1
+      fi
+      run_tool pack_game "${args[@]}"
+      ;;
+    3)
       if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
         printf '  %s%s%s private repositories need %sGH_TOKEN%s set\n\n' \
           "$dim" "$dot" "$reset" "$cyan" "$reset"
       fi
       run_tool stream_install
+      ;;
+    4)
+      printf '  %sRelease URL or installed folder first?%s [release/installed] ' "$dim" "$reset"
+      read -r which
+      if [[ "$which" == "installed" ]]; then
+        printf '  Installed folder: '
+        read -r folder
+        printf '  Release URL or manifest: '
+        read -r source
+      else
+        printf '  %sRelease URL or manifest%s: ' "$dim" "$reset"
+        read -r source
+        printf '  %sInstalled folder%s: ' "$dim" "$reset"
+        read -r folder
+      fi
+      run_tool stream_install --check "$source" "$folder"
       ;;
     *)
       printf '  %sunknown choice%s %s\n' "$red" "$reset" "$choice" >&2
