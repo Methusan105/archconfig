@@ -202,10 +202,23 @@ function Show-Progress {
     if ($barWidth -lt 6) { $barWidth = 6 }
     if ($barWidth -gt 44) { $barWidth = 44 }
 
-    $filled = [int]($fraction * $barWidth)
-    $full = "#"; $empty = "-"
-    if ($Style.Unicode) { $full = [string][char]0x2588; $empty = [string][char]0x2591 }
-    $bar = ($full * $filled) + ($empty * ($barWidth - $filled))
+    $bar = ""
+    if ($Style.Unicode) {
+        $exact = $fraction * $barWidth
+        $filled = [int][math]::Floor($exact)
+        $partialGlyphs = @("", [string][char]0x258f, [string][char]0x258e, [string][char]0x258d,
+                           [string][char]0x258c, [string][char]0x258b, [string][char]0x258a,
+                           [string][char]0x2589)
+        $remainder = [int](($exact - $filled) * 8.0 + 0.5)
+        if ($remainder -gt 7) { $remainder = 7 }
+        $bar = ([string][char]0x2588) * $filled
+        if ($filled -lt $barWidth -and $remainder -gt 0) { $bar += $partialGlyphs[$remainder] }
+        $used = $filled + $(if ($remainder -gt 0) { 1 } else { 0 })
+        $bar += ([string][char]0x2591) * ($barWidth - $used)
+    } else {
+        $filled = [int]($fraction * $barWidth)
+        $bar = ("#" * $filled) + ("-" * ($barWidth - $filled))
+    }
 
     $line = "  {0}  {1}" -f $bar, $tail
     if ($Style.Escapes) {
@@ -888,7 +901,7 @@ function Invoke-LauncherUi {
                         $total = [uint64](($text | ConvertFrom-Json).total_uncompressed_bytes)
                     } catch { }
                     $host_exe = (Get-Process -Id $PID).Path
-                    $child = Start-Process -FilePath $host_exe -PassThru -WindowStyle Hidden -ArgumentList @(
+                    $child = Start-Process -FilePath $host_exe -PassThru -NoNewWindow -ArgumentList @(
                         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath,
                         "-Mode", "install", "-InputSource", $manifest, "-InstallDir", $dir
                     )
