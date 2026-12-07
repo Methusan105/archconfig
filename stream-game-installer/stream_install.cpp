@@ -36,7 +36,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.11.0";
+constexpr const char* kVersion = "5.12.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -604,10 +604,15 @@ int main(int argc, char* argv[]) {
 
     std::vector<std::string> args;
     bool check_only = false;
+    bool force_reinstall = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--check") {
             check_only = true;
+            continue;
+        }
+        if (arg == "--force") {
+            force_reinstall = true;
             continue;
         }
         args.emplace_back(arg);
@@ -891,6 +896,26 @@ int main(int argc, char* argv[]) {
             source.url = (base_dir / part).string();
         }
         sources.push_back(std::move(source));
+    }
+
+    // Pointing an installed game at the base pack re-downloads the whole game, which
+    // is never what someone means when the base manifest carries a chain.
+    if (!check_only && !force_reinstall && !manifest.value("patch", false) &&
+        !manifest.value("next", std::string()).empty()) {
+        json record = json::object();
+        std::ifstream record_in(target_path / ".stream-install.json");
+        if (record_in) {
+            try { record_in >> record; } catch (const json::exception&) { record = json::object(); }
+        }
+        const std::string installed_version = record.value("target_version", std::string());
+        if (!installed_version.empty()) {
+            std::cerr << "  this folder already has " << installed_version
+                      << " and the source you gave is the base pack, which would download"
+                         " everything again." << std::endl;
+            std::cerr << "  apply the update instead: " << manifest.value("next", std::string())
+                      << "  (or pass --force to reinstall the base)" << std::endl;
+            return 2;
+        }
     }
 
     const std::string target_version = manifest.value("target_version", std::string());
