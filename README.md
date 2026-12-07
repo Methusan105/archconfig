@@ -323,6 +323,24 @@ every successful run, so a cron job or scheduled task can branch on that.
   reports success. Packs made before 5.3.0 carry no link list, so a resumed old
   pack can keep such a placeholder.
 
+### The launcher window
+
+`stream_install` with no arguments opens a launcher in your browser: every game
+in the releases list with its size and part count, an install folder you can
+pick with a built-in browser, connections, and a progress bar with speed and
+ETA. It is served by the installer on `127.0.0.1` and rendered by the browser you
+already have — no Electron, no Node, no Python, and nothing to install.
+
+```bash
+stream_install                 # the window
+stream_install --ui --port 8477 --repo OWNER/NAME
+game_installer_launcher        # option 1 is the window
+```
+
+The same page is served by `GameInstaller.ps1` on Windows (`-Mode ui`, or just
+run the script), so both platforms look identical. The folder picker is the
+page's own listing endpoint, which is why no `zenity`/`kdialog` is needed.
+
 ### Windows
 
 `GameInstaller.ps1` is the same tool for Windows, driven by the `tar.exe` that

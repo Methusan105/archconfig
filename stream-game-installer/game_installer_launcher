@@ -65,19 +65,21 @@ main() {
 
   if [[ -z "$choice" ]]; then
     banner
-    printf '  %s1%s  Pack a game folder into split parts\n' "$cyan" "$reset"
-    printf '  %s2%s  Pack an update %s one patch per base version\n' "$cyan" "$reset" "$dot"
-    printf '  %s3%s  Install or update by streaming\n' "$cyan" "$reset"
-    printf '  %s4%s  Check whether a game has an update\n' "$cyan" "$reset"
-    printf '  %s5%s  Pack every update in a folder, in order\n' "$cyan" "$reset"
-    printf '\n  %sChoose%s [1-5] ' "$dim" "$reset"
+    printf '  %s1%s  Open the launcher window %s releases, folder, connections\n' "$cyan" "$reset" "$dot"
+    printf '  %s2%s  Pack a game folder into split parts\n' "$cyan" "$reset"
+    printf '  %s3%s  Pack an update %s one patch per base version\n' "$cyan" "$reset" "$dot"
+    printf '  %s4%s  Install or update by streaming (terminal)\n' "$cyan" "$reset"
+    printf '  %s5%s  Check whether a game has an update\n' "$cyan" "$reset"
+    printf '  %s6%s  Pack every update in a folder, in order\n' "$cyan" "$reset"
+    printf '\n  %sChoose%s [1-6, Enter for the window] ' "$dim" "$reset"
     read -r choice
     echo
   fi
 
-  case "$choice" in
-    1) run_tool pack_game ;;
-    2)
+  case "${choice:-1}" in
+    1) run_tool stream_install --ui ;;
+    2) run_tool pack_game ;;
+    3)
       printf '  %sPack%s 1) a folder of changed files (no base needed)  2) from previous manifests\n' "$dim" "$reset"
       printf '  %schoose%s [1/2] ' "$dim" "$reset"
       read -r how
@@ -108,14 +110,14 @@ main() {
 
       run_tool pack_game "${args[@]}"
       ;;
-    3)
+    4)
       if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
         printf '  %s%s%s private repositories need %sGH_TOKEN%s set\n\n' \
           "$dim" "$dot" "$reset" "$cyan" "$reset"
       fi
       run_tool stream_install
       ;;
-    5)
+    6)
       printf '  %sFolder holding one subfolder per update%s (named like v461.691): ' "$dim" "$reset"
       read -r parent
       printf '  %sBase game manifest%s (URL or path to chain onto, blank to skip): ' "$dim" "$reset"
@@ -124,7 +126,7 @@ main() {
       [[ -n "$base" ]] && args+=(--link "$base")
       run_tool pack_game "${args[@]}"
       ;;
-    4)
+    5)
       printf '  %sRelease URL or installed folder first?%s [release/installed] ' "$dim" "$reset"
       read -r which
       if [[ "$which" == "installed" ]]; then

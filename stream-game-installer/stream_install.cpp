@@ -27,18 +27,20 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/statvfs.h>
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
 #include "ui.hpp"
+#include "launcher_html.hpp"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.17.0";
+constexpr const char* kVersion = "5.18.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -57,6 +59,16 @@ void on_interrupt(int) {
 [[noreturn]] void fail(const std::string& message) {
     std::cerr << "\nError: " << message << std::endl;
     std::exit(1);
+}
+
+std::string shell_quote(const std::string& value) {
+    std::string quoted = "'";
+    for (char c : value) {
+        if (c == '\'') quoted += "'\\''";
+        else quoted += c;
+    }
+    quoted += "'";
+    return quoted;
 }
 
 std::string expand_tilde(const std::string& path) {
@@ -903,6 +915,411 @@ RangeResult stream_part_parallel(const std::string& url, const std::string& toke
     return RangeResult::Ok;
 }
 
+// ------------------------- Launcher UI -------------------------
+//
+// A local page served from the installer itself: no Electron, no Node, no Python.
+// The browser is the renderer; this process only answers a handful of JSON
+// endpoints and owns the installer child.
+
+constexpr int kDefaultUiPort = 8477;
+
+struct UiState {
+    pid_t child = -1;
+    std::string tag;
+    std::string dir;
+    uint64_t total = 0;
+    double rate = 0;
+    uint64_t last_bytes = 0;
+    std::chrono::steady_clock::time_point last_sample = std::chrono::steady_clock::now();
+    std::string error;
+    bool done = false;
+};
+
+uint64_t directory_bytes(const fs::path& root) {
+    std::error_code ec;
+    uint64_t total = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             root, fs::directory_options::skip_permission_denied, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind(".stream-install", 0) == 0) continue;
+        std::error_code size_error;
+        if (entry.is_regular_file(size_error) && !size_error) total += entry.file_size(size_error);
+    }
+    return total;
+}
+
+uint64_t free_bytes(const fs::path& path) {
+    fs::path probe = path;
+    std::error_code ec;
+    while (!probe.empty() && !fs::exists(probe, ec)) probe = probe.parent_path();
+
+    struct statvfs info {};
+    if (statvfs(probe.empty() ? "/" : probe.c_str(), &info) != 0) return 0;
+    return static_cast<uint64_t>(info.f_bavail) * info.f_frsize;
+}
+
+std::string http_get(CURL* curl, const std::string& url, const std::string& token) {
+    std::string body;
+    const Request request = github_request(url, token, false);
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    apply_protocols(curl, request.headers != nullptr);
+    curl_easy_perform(curl);
+    return body;
+}
+
+json list_games(CURL* curl, const std::string& repo, const std::string& token) {
+    json games = json::array();
+    const std::string body = http_get(
+        curl, std::string(kApiBase) + "/repos/" + repo + "/releases?per_page=100", token);
+    if (body.empty()) return games;
+
+    json releases = json::array();
+    try { releases = json::parse(body); } catch (const json::exception&) { return games; }
+    if (!releases.is_array()) return games;
+
+    for (const auto& release : releases) {
+        const std::string tag = release.value("tag_name", std::string());
+        if (tag.empty()) continue;
+
+        bool has_manifest = false;
+        uint64_t size = 0;
+        int parts = 0;
+        for (const auto& asset : release.value("assets", json::array())) {
+            const std::string name = asset.value("name", std::string());
+            size += asset.value("size", uint64_t {0});
+            if (name == "game_installer.json") has_manifest = true;
+            if (name.rfind("game_data.tar.", 0) == 0 || name.rfind("update", 0) == 0) ++parts;
+        }
+        if (!has_manifest) continue;
+
+        games.push_back({
+            {"tag", tag},
+            {"name", release.value("name", tag)},
+            {"size", size},
+            {"parts", parts},
+            {"updated", release.value("published_at", std::string())},
+            {"manifest",
+             "https://github.com/" + repo + "/releases/download/" + tag + "/game_installer.json"},
+        });
+    }
+    return games;
+}
+
+
+std::string url_decode(const std::string& raw) {
+    std::string out;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size()) {
+            out += static_cast<char>(std::stoi(raw.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else if (raw[i] == '+') {
+            out += ' ';
+        } else {
+            out += raw[i];
+        }
+    }
+    return out;
+}
+
+std::string query_value(const std::string& path, const std::string& key) {
+    const size_t mark = path.find(key + "=");
+    if (mark == std::string::npos) return "";
+    const size_t start = mark + key.size() + 1;
+    const size_t end = path.find('&', start);
+    return url_decode(path.substr(start, end == std::string::npos ? std::string::npos : end - start));
+}
+
+// The page browses folders through here: no zenity/kdialog needed, and it behaves
+// the same on Windows.
+json list_folders(const std::string& requested) {
+    std::error_code ec;
+    fs::path target = requested.empty() ? fs::path(std::getenv("HOME") ? std::getenv("HOME") : "/")
+                                        : fs::path(expand_tilde(requested));
+    target = fs::absolute(target).lexically_normal();
+    if (!fs::is_directory(target, ec)) {
+        return {{"error", "not a folder: " + target.string()}};
+    }
+
+    std::vector<std::string> dirs;
+    for (const auto& entry : fs::directory_iterator(target, fs::directory_options::skip_permission_denied, ec)) {
+        std::error_code dir_error;
+        if (entry.is_directory(dir_error) && !dir_error) {
+            const std::string name = entry.path().filename().string();
+            if (!name.empty() && name[0] != '.') dirs.push_back(name);
+        }
+    }
+    std::sort(dirs.begin(), dirs.end());
+
+    const fs::path parent = target.has_parent_path() ? target.parent_path() : target;
+    return {{"path", target.string()}, {"parent", parent.string()}, {"dirs", dirs},
+            {"free", free_bytes(target)}};
+}
+
+std::string pick_folder_dialog() {
+    for (const char* command : {"zenity --file-selection --directory 2>/dev/null",
+                                "kdialog --getexistingdirectory \"$HOME\" 2>/dev/null"}) {
+        FILE* pipe = popen(command, "r");
+        if (pipe == nullptr) continue;
+        char buffer[4096];
+        std::string out;
+        size_t got = 0;
+        while ((got = fread(buffer, 1, sizeof buffer, pipe)) > 0) out.append(buffer, got);
+        const int status = pclose(pipe);
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+        if (status == 0 && !out.empty()) return out;
+    }
+    return "";
+}
+
+void serve_client(int fd, const std::string& method, const std::string& path,
+                  const std::string& body, CURL* curl, const std::string& repo,
+                  const std::string& token, UiState& state) {
+    auto respond = [&](int code, const std::string& type, const std::string& payload) {
+        const std::string status = code == 200 ? "200 OK" : (code == 400 ? "400 Bad Request" : "500 Error");
+        std::string head = "HTTP/1.1 " + status + "\r\nContent-Type: " + type +
+                           "\r\nContent-Length: " + std::to_string(payload.size()) +
+                           "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        const ssize_t ignored = write(fd, head.data(), head.size());
+        (void)ignored;
+        size_t sent = 0;
+        while (sent < payload.size()) {
+            const ssize_t n = write(fd, payload.data() + sent, payload.size() - sent);
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+    };
+    auto respond_json = [&](const json& value) { respond(200, "application/json", value.dump()); };
+
+    if (method == "GET" && (path == "/" || path == "/index.html")) {
+        respond(200, "text/html; charset=utf-8", kLauncherHtml);
+        return;
+    }
+    if (path == "/api/games") {
+        respond_json({{"repo", repo}, {"games", list_games(curl, repo, token)}});
+        return;
+    }
+    if (path == "/api/caps") {
+        respond_json({{"connections", true}, {"port", 0}});
+        return;
+    }
+    if (path == "/api/home") {
+        const char* home = std::getenv("HOME");
+        respond_json({{"home", home != nullptr ? home : ""}});
+        return;
+    }
+    if (path.rfind("/api/space", 0) == 0) {
+        std::string target;
+        const size_t mark = path.find("path=");
+        if (mark != std::string::npos) {
+            std::string raw = path.substr(mark + 5);
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (raw[i] == '%' && i + 2 < raw.size()) {
+                    target += static_cast<char>(std::stoi(raw.substr(i + 1, 2), nullptr, 16));
+                    i += 2;
+                } else if (raw[i] == '+') {
+                    target += ' ';
+                } else {
+                    target += raw[i];
+                }
+            }
+        }
+        respond_json({{"free", target.empty() ? 0 : free_bytes(expand_tilde(target))}});
+        return;
+    }
+    if (path.rfind("/api/ls", 0) == 0) {
+        respond_json(list_folders(query_value(path, "path")));
+        return;
+    }
+    if (path == "/api/pick-folder" && method == "POST") {
+        respond_json({{"path", pick_folder_dialog()}});
+        return;
+    }
+    if (path == "/api/install" && method == "POST") {
+        json request;
+        try { request = json::parse(body); } catch (const json::exception&) {
+            respond_json({{"ok", false}, {"error", "bad request"}});
+            return;
+        }
+        const std::string manifest = request.value("manifest", std::string());
+        const std::string dir = request.value("dir", std::string());
+        const int connections = std::max(1, std::min(8, request.value("connections", 1)));
+        const bool force = request.value("force", false);
+        if (manifest.empty() || dir.empty()) {
+            respond_json({{"ok", false}, {"error", "pick a release and a folder first"}});
+            return;
+        }
+
+        std::string text;
+        const long status = fetch_text(curl, github_request(manifest, token, false), text);
+        uint64_t total = 0;
+        if (status == 200) {
+            try {
+                json m = json::parse(text);
+                total = m.value("total_uncompressed_bytes", uint64_t {0});
+            } catch (const json::exception&) { }
+        }
+
+        const pid_t pid = fork();
+        if (pid == 0) {
+            std::string arg_connections = std::to_string(connections);
+            if (force) {
+                execl("/proc/self/exe", "stream_install", "--connections", arg_connections.c_str(),
+                      "--force", manifest.c_str(), dir.c_str(), static_cast<char*>(nullptr));
+            } else {
+                execl("/proc/self/exe", "stream_install", "--connections", arg_connections.c_str(),
+                      manifest.c_str(), dir.c_str(), static_cast<char*>(nullptr));
+            }
+            _exit(127);
+        }
+        if (pid < 0) {
+            respond_json({{"ok", false}, {"error", "cannot start the installer"}});
+            return;
+        }
+
+        state.child = pid;
+        state.dir = dir;
+        state.tag = request.value("tag", std::string());
+        state.total = total;
+        state.rate = 0;
+        state.last_bytes = 0;
+        state.last_sample = std::chrono::steady_clock::now();
+        state.error.clear();
+        state.done = false;
+        respond_json({{"ok", true}});
+        return;
+    }
+    if (path == "/api/stop" && method == "POST") {
+        if (state.child > 0) kill(state.child, SIGTERM);
+        respond_json({{"ok", true}});
+        return;
+    }
+    if (path == "/api/status") {
+        bool running = false;
+        if (state.child > 0) {
+            int status = 0;
+            const pid_t waited = waitpid(state.child, &status, WNOHANG);
+            if (waited == 0) {
+                running = true;
+            } else {
+                state.child = -1;
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    state.error = "the installer exited with an error";
+                } else {
+                    state.done = true;
+                }
+            }
+        }
+
+        const uint64_t bytes = state.dir.empty() ? 0 : directory_bytes(state.dir);
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - state.last_sample).count();
+        if (running && elapsed > 0.5) {
+            const double instant = static_cast<double>(bytes - state.last_bytes) / elapsed;
+            state.rate = state.rate <= 0 ? instant : state.rate * 0.6 + instant * 0.4;
+            state.last_bytes = bytes;
+            state.last_sample = now;
+        }
+
+        int part = 0;
+        int parts = 0;
+        {
+            std::ifstream in(fs::path(state.dir) / ".stream-install.state");
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.rfind("part ", 0) == 0) part = std::atoi(line.c_str() + 5);
+            }
+        }
+        respond_json({{"running", running},
+                      {"bytes", bytes},
+                      {"total", state.total},
+                      {"rate", state.rate},
+                      {"part", part + 1},
+                      {"parts", parts},
+                      {"done", state.done},
+                      {"error", state.error}});
+        return;
+    }
+
+    respond(400, "text/plain", "not found");
+}
+
+int run_launcher_ui(const std::string& repo, int port) {
+    const std::string token = github_token();
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) fail("curl initialisation failed");
+    CURL* curl = curl_easy_init();
+    if (curl == nullptr) fail("curl initialisation failed");
+    base_curl_options(curl);
+
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) fail("cannot create a socket");
+    int reuse = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<uint16_t>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+        fail("port " + std::to_string(port) + " is busy; pass --port N");
+    }
+    listen(listener, 16);
+
+    const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
+    std::cout << "  Stream Game Installer launcher\n  " << url << "\n  Ctrl-C to stop\n" << std::endl;
+
+    std::thread opener([url] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        const std::string command = "xdg-open " + shell_quote(url) + " >/dev/null 2>&1";
+        const int ignored = std::system(command.c_str());
+        (void)ignored;
+    });
+    opener.detach();
+
+    UiState state;
+    while (true) {
+        const int client = accept(listener, nullptr, nullptr);
+        if (client < 0) continue;
+
+        std::string request;
+        char buffer[8192];
+        ssize_t got = 0;
+        while ((got = read(client, buffer, sizeof buffer)) > 0) {
+            request.append(buffer, static_cast<size_t>(got));
+            if (request.find("\r\n\r\n") != std::string::npos) break;
+            if (request.size() > 1 << 20) break;
+        }
+
+        const size_t first_space = request.find(' ');
+        const size_t second_space = request.find(' ', first_space + 1);
+        const std::string method = first_space == std::string::npos ? "" : request.substr(0, first_space);
+        const std::string path =
+            second_space == std::string::npos ? "/" : request.substr(first_space + 1,
+                                                                    second_space - first_space - 1);
+
+        std::string body;
+        const size_t header_end = request.find("\r\n\r\n");
+        if (header_end != std::string::npos) {
+            const size_t length_mark = request.find("Content-Length:");
+            if (length_mark != std::string::npos) {
+                const size_t length = std::strtoul(request.c_str() + length_mark + 15, nullptr, 10);
+                body = request.substr(header_end + 4);
+                while (body.size() < length) {
+                    const ssize_t more = read(client, buffer, sizeof buffer);
+                    if (more <= 0) break;
+                    body.append(buffer, static_cast<size_t>(more));
+                }
+            }
+        }
+
+        serve_client(client, method, path, body, curl, repo, token, state);
+        close(client);
+    }
+    return 0;
+}
+
 [[noreturn]] void follow_next(const json& manifest, const std::string& base_url,
                               const std::map<std::string, GitHubAsset>& api_assets,
                               const std::string& manifest_url, const fs::path& target_path) {
@@ -931,6 +1348,9 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> args;
     bool check_only = false;
     bool force_reinstall = false;
+    bool ui_mode = false;
+    int ui_port = kDefaultUiPort;
+    std::string ui_repo = "Methusan105/Games-and-Programs";
     int connections = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -940,6 +1360,20 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--force") {
             force_reinstall = true;
+            continue;
+        }
+        if (arg == "--ui") {
+            ui_mode = true;
+            continue;
+        }
+        if (arg == "--port") {
+            if (i + 1 >= argc) fail("--port needs a number");
+            ui_port = std::atoi(argv[++i]);
+            continue;
+        }
+        if (arg == "--repo") {
+            if (i + 1 >= argc) fail("--repo needs owner/name");
+            ui_repo = argv[++i];
             continue;
         }
         if (arg == "--connections") {
@@ -956,7 +1390,11 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: stream_install [--check] [--connections N] [SOURCE] [INSTALL_DIR]\n"
+            std::cout << "Usage: stream_install [--ui [--port N] [--repo OWNER/NAME]]\n"
+                      << "       stream_install [--check] [--connections N] [SOURCE] [INSTALL_DIR]\n\n"
+                      << "With no arguments the launcher window opens in your browser.\n"
+                      << "--ui             serve the launcher on 127.0.0.1 (default)\n"
+                      << "--repo OWNER/NAME  repository whose releases are listed\n"
                       << "--connections N  parallel range connections per part (default 1). Only\n"
                       << "                 helps when one connection is being throttled.\n"
                       << "--check  report whether the release is newer than what is installed, then\n"
@@ -975,6 +1413,10 @@ int main(int argc, char* argv[]) {
     CURL* curl = curl_easy_init();
     if (curl == nullptr) fail("curl initialisation failed");
     base_curl_options(curl);
+
+    if (ui_mode || args.empty()) {
+        return run_launcher_ui(ui_repo, ui_port);
+    }
 
     std::string input_source = args.empty() ? "" : args.front();
     std::string install_dir = args.size() >= 2 ? args[1] : "";

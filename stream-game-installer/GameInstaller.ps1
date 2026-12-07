@@ -50,7 +50,7 @@
 #>
 
 param(
-    [ValidateSet("menu", "pack", "install", "speedtest", "check")]
+    [ValidateSet("menu", "ui", "pack", "install", "speedtest", "check")]
     [string]$Mode = "menu",
     [string]$GameDir,
     [string]$OutputDir,
@@ -64,7 +64,9 @@ param(
     [string]$RemovedList,
     [string]$Link,
     [string]$Requires,
-    [string]$TarPath = "tar.exe"
+    [string]$TarPath = "tar.exe",
+    [int]$Port = 8477,
+    [string]$Repo = "Methusan105/Games-and-Programs"
 )
 
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
@@ -75,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.17.0"
+$script:Version = "5.18.0"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -425,6 +427,437 @@ function Get-ManifestForSource {
     $httpClient.Dispose()
 
     return @{ Manifest = ($text | ConvertFrom-Json); Resolved = $resolved }
+}
+
+
+# ------------------------- Launcher window -------------------------
+#
+# The same page the Linux build serves, so both platforms look identical. No
+# zenity, no WinForms: the page lists folders through /api/ls.
+
+$script:LauncherHtml = @'
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Stream Game Installer</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0f1115;--panel:#171a21;--panel2:#1e222b;--line:#262b36;--text:#e7ecf3;--dim:#93a0b4;--accent:#4cc2ff;--ok:#48d597;--bad:#ff6b6b}
+@media (prefers-color-scheme:light){:root{--bg:#f5f7fb;--panel:#fff;--panel2:#eef2f8;--line:#dde3ec;--text:#111826;--dim:#5b6b82;--accent:#0b7fd4;--ok:#0f9d63;--bad:#d33}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;align-items:center;gap:12px;padding:18px 22px;border-bottom:1px solid var(--line)}
+header h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.01em}
+header .sub{color:var(--dim);font-size:13px}
+main{display:grid;grid-template-columns:1fr 360px;gap:18px;padding:18px 22px;max-width:1280px;margin:0 auto}
+@media (max-width:900px){main{grid-template-columns:1fr}}
+.games{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;cursor:pointer;transition:border-color .12s,transform .12s}
+.card:hover{border-color:var(--accent);transform:translateY(-1px)}
+.card.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.card h3{margin:0 0 6px;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .meta{color:var(--dim);font-size:12.5px;display:flex;gap:10px;flex-wrap:wrap}
+.tag{background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:11.5px;color:var(--dim)}
+aside{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;height:fit-content;position:sticky;top:18px}
+aside h2{font-size:14px;margin:0 0 14px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+label{display:block;font-size:12.5px;color:var(--dim);margin:12px 0 5px}
+input[type=text],select{width:100%;padding:9px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--text);font:inherit;font-size:13.5px}
+.row{display:flex;gap:8px}
+button{font:inherit;font-size:13.5px;padding:9px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--text);cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#04121c;font-weight:600}
+button.primary:disabled{opacity:.45;cursor:not-allowed}
+button.danger{color:var(--bad);border-color:var(--bad)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.bar{height:8px;border-radius:99px;background:var(--panel2);overflow:hidden;margin-top:8px}
+.bar>div{height:100%;width:0;background:var(--accent);transition:width .3s}
+.state{margin-top:10px;font-size:13px;color:var(--dim);min-height:20px}
+.state.ok{color:var(--ok)}.state.bad{color:var(--bad)}
+.hint{font-size:12px;color:var(--dim);margin-top:6px}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:s .8s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes s{to{transform:rotate(360deg)}}
+</style></head>
+<body>
+<header>
+  <h1>Stream Game Installer</h1>
+  <span class="sub" id="repo">games-and-programs</span>
+  <span style="flex:1"></span>
+  <button id="refresh">Refresh</button>
+</header>
+<main>
+  <section>
+    <div class="games" id="games"><div class="state"><span class="spin"></span>Loading releases…</div></div>
+  </section>
+  <aside>
+    <h2>Install</h2>
+    <div id="picked" class="mono" style="font-size:13px;color:var(--text)">No release selected</div>
+
+    <label>Install folder</label>
+    <div class="row">
+      <input type="text" id="dir" placeholder="/home/you/Games" autocomplete="off">
+      <button id="browse">Browse</button>
+    </div>
+    <div class="hint" id="space"></div>
+
+    <label id="connlabel">Connections per part</label>
+    <select id="connections">
+      <option value="1">1 — default, lowest memory</option>
+      <option value="2">2 — flattens slow patches</option>
+      <option value="3">3 — fastest measured on some links</option>
+    </select>
+
+    <label>Behaviour on an existing install</label>
+    <select id="mode">
+      <option value="update">Verify and apply only what is missing</option>
+      <option value="force">Reinstall the base anyway</option>
+    </select>
+
+    <div style="margin-top:16px" class="row">
+      <button class="primary" id="go" disabled style="flex:1">Install</button>
+      <button id="stop" class="danger" disabled>Stop</button>
+    </div>
+
+    <div class="bar"><div id="prog"></div></div>
+    <div class="state" id="state">Idle</div>
+    <div class="hint mono" id="stats"></div>
+  </aside>
+</main>
+<div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);align-items:center;justify-content:center;z-index:9">
+  <div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(560px,92vw);max-height:80vh;display:flex;flex-direction:column">
+    <div style="padding:14px 16px;border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center">
+      <strong style="font-size:14px">Choose a folder</strong>
+      <span class="mono" id="mpath" style="color:var(--dim);font-size:12px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+      <button id="mup">Up</button>
+      <button id="mclose">Cancel</button>
+    </div>
+    <div id="mlist" style="overflow:auto;padding:6px 0;flex:1"></div>
+    <div style="padding:12px 16px;border-top:1px solid var(--line);display:flex;gap:10px;align-items:center">
+      <span class="hint" id="mfree" style="flex:1"></span>
+      <button class="primary" id="muse">Use this folder</button>
+    </div>
+  </div>
+</div>
+<script>
+let games = [], selected = null, poll = null;
+const $ = (id) => document.getElementById(id);
+const fmt = (b) => b > 1e9 ? (b/1e9).toFixed(2)+" GB" : (b/1e6).toFixed(1)+" MB";
+
+async function load() {
+  $("games").innerHTML = '<div class="state"><span class="spin"></span>Loading releases…</div>';
+  try {
+    const r = await fetch("/api/games").then(r => r.json());
+    games = r.games || [];
+    $("repo").textContent = r.repo || "games-and-programs";
+    if (!games.length) { $("games").innerHTML = '<div class="state">No releases with a manifest found.</div>'; return; }
+    $("games").innerHTML = games.map(g => `
+      <div class="card" data-tag="${g.tag}">
+        <h3 title="${g.name}">${g.name}</h3>
+        <div class="meta">
+          <span class="tag">${g.tag}</span>
+          <span>${fmt(g.size)}</span>
+          <span>${g.parts} parts</span>
+          ${g.updated ? `<span>${g.updated.slice(0,10)}</span>` : ""}
+        </div>
+      </div>`).join("");
+    document.querySelectorAll(".card").forEach(c => c.onclick = () => pick(c.dataset.tag));
+  } catch (e) { $("games").innerHTML = '<div class="state bad">Could not reach the installer backend.</div>'; }
+}
+
+function pick(tag) {
+  selected = games.find(g => g.tag === tag);
+  document.querySelectorAll(".card").forEach(c => c.classList.toggle("sel", c.dataset.tag === tag));
+  $("picked").textContent = selected.name;
+  const d = $("dir").value.trim();
+  if (!d) $("dir").value = suggested(selected.name);
+  $("go").disabled = false;
+  updateSpace();
+}
+const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\\\Games\\\\" : (window.HOME_HINT || "~/Games/")) + name.replace(/[\\/:*?"<>|]/g, "");
+
+let mcurrent = "";
+async function browse() { await openDir($("dir").value.trim() || ""); $("modal").style.display = "flex"; }
+async function openDir(p) {
+  const r = await fetch("/api/ls?path=" + encodeURIComponent(p)).then(r => r.json()).catch(() => null);
+  if (!r || r.error) { $("mlist").innerHTML = `<div class="state bad" style="padding:14px">${(r && r.error) || "cannot read that folder"}</div>`; return; }
+  mcurrent = r.path;
+  $("mpath").textContent = r.path;
+  $("mfree").textContent = r.free ? fmt(r.free) + " free" : "";
+  $("mlist").innerHTML = r.dirs.length
+    ? r.dirs.map(d => `<div class="row-item" data-d="${d}" style="padding:9px 16px;cursor:pointer;border-bottom:1px solid var(--line)">${d}</div>`).join("")
+    : '<div class="hint" style="padding:14px 16px">No subfolders — you can use this one.</div>';
+  document.querySelectorAll("#mlist .row-item").forEach(el =>
+    el.onclick = () => openDir(mcurrent.replace(/[\\/]$/, "") + "/" + el.dataset.d));
+}
+$("mup").onclick = () => openDir(mcurrent.replace(/[\\/][^\\/]*$/, "") || "/");
+$("mclose").onclick = () => { $("modal").style.display = "none"; };
+$("muse").onclick = () => { $("dir").value = mcurrent; $("modal").style.display = "none"; updateSpace(); };
+
+async function updateSpace() {
+  const dir = $("dir").value.trim();
+  if (!dir) { $("space").textContent = ""; return; }
+  const r = await fetch("/api/space?path=" + encodeURIComponent(dir)).then(r => r.json()).catch(() => ({}));
+  $("space").textContent = r.free ? `${fmt(r.free)} free on that volume` : "";
+}
+
+async function install() {
+  if (!selected) return;
+  const body = {tag: selected.tag, dir: $("dir").value.trim(), connections: +$("connections").value, force: $("mode").value === "force"};
+  $("go").disabled = true; $("stop").disabled = false;
+  const r = await fetch("/api/install", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
+  if (!r.ok) { $("state").textContent = r.error || "Could not start"; $("state").className = "state bad"; $("go").disabled = false; $("stop").disabled = true; return; }
+  startPolling();
+}
+
+function startPolling() {
+  clearInterval(poll);
+  poll = setInterval(async () => {
+    const s = await fetch("/api/status").then(r => r.json()).catch(() => null);
+    if (!s) return;
+    const pct = s.total ? Math.min(100, s.bytes * 100 / s.total) : 0;
+    $("prog").style.width = pct.toFixed(1) + "%";
+    $("state").className = "state" + (s.running ? "" : (s.error ? " bad" : (s.done ? " ok" : "")));
+    if (s.running) {
+      const eta = s.rate > 0 && s.total > s.bytes ? (s.total - s.bytes) / s.rate : 0;
+      const hh = Math.floor(eta / 3600), mm = Math.floor(eta % 3600 / 60), ss = Math.floor(eta % 60);
+      const etaText = eta > 0 ? `${hh}:${String(mm).padStart(2,"0")}:${String(ss).padStart(2,"0")}` : "--:--";
+      $("state").textContent = `${pct.toFixed(1)}%`;
+      $("stats").textContent =
+        `${fmt(s.bytes)} / ${fmt(s.total)}   ${(s.rate/1e6).toFixed(1)} MB/s   ETA ${etaText}` +
+        (s.part ? `   part ${s.part}` : "");
+    } else {
+      $("state").textContent = s.error ? s.error : (s.done ? "Finished" : "Stopped");
+      if (s.done) $("stats").textContent = `${fmt(s.bytes)} written`;
+      $("go").disabled = !selected; $("stop").disabled = true;
+      clearInterval(poll);
+    }
+  }, 1000);
+}
+
+async function stop() {
+  await fetch("/api/stop", {method:"POST"});
+  $("stop").disabled = true;
+}
+
+fetch("/api/caps").then(r => r.json()).then(c => {
+  if (c.connections === false) {
+    $("connlabel").style.display = "none";
+    $("connections").style.display = "none";
+  }
+}).catch(() => {});
+
+$("refresh").onclick = load;
+$("browse").onclick = browse;
+$("go").onclick = install;
+$("stop").onclick = stop;
+$("dir").onchange = updateSpace;
+load();
+fetch("/api/home").then(r => r.json()).then(r => { if (r.home && !$("dir").value) $("dir").value = r.home + (navigator.userAgent.includes("Win") ? "\\\\Games" : "/Games"); }).catch(() => {});
+</script>
+</body></html>
+
+'@
+
+function Invoke-LauncherUi {
+    param([string]$Repository = "Methusan105/Games-and-Programs", [int]$Port = 8477)
+
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+    try { $listener.Start() } catch { Write-Error "Port $Port is busy; pass -Port N"; exit 1 }
+
+    $url = "http://127.0.0.1:$Port/"
+    Write-Host "  Stream Game Installer launcher`n  $url`n  Ctrl-C to stop`n"
+    try {
+        if ([System.Environment]::OSVersion.Platform -eq 'Win32NT') { Start-Process $url | Out-Null }
+        else { & xdg-open $url 2>$null | Out-Null }
+    } catch { }
+
+    $state = @{ Child = $null; Dir = ""; Total = [uint64]0; Rate = 0.0; Last = [uint64]0
+                LastAt = Get-Date; Error = ""; Done = $false }
+
+    function Send-Response {
+        param($Stream, [int]$Code, [string]$Type, [string]$Body)
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+        $head = "HTTP/1.1 $Code OK`r`nContent-Type: $Type`r`nContent-Length: $($bytes.Length)`r`nCache-Control: no-store`r`nConnection: close`r`n`r`n"
+        $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
+        $Stream.Write($headBytes, 0, $headBytes.Length)
+        $Stream.Write($bytes, 0, $bytes.Length)
+        $Stream.Flush()
+    }
+
+    function Send-Json {
+        param($Stream, $Value)
+        Send-Response -Stream $Stream -Code 200 -Type "application/json" -Body ($Value | ConvertTo-Json -Depth 8 -Compress)
+    }
+
+    function Get-DirSize {
+        param([string]$Path)
+        if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return [uint64]0 }
+        $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike ".stream-install*" } |
+            Measure-Object -Property Length -Sum).Sum
+        if ($null -eq $sum) { return [uint64]0 }
+        return [uint64]$sum
+    }
+
+    while ($true) {
+        $client = $listener.AcceptTcpClient()
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 20000
+
+        $buffer = New-Object byte[] 16384
+        $builder = New-Object System.Text.StringBuilder
+        while ($true) {
+            $read = 0
+            try { $read = $stream.Read($buffer, 0, $buffer.Length) } catch { break }
+            if ($read -le 0) { break }
+            [void]$builder.Append([System.Text.Encoding]::UTF8.GetString($buffer, 0, $read))
+            if ($builder.ToString().Contains("`r`n`r`n")) { break }
+        }
+        $request = $builder.ToString()
+        if (-not $request) { $client.Close(); continue }
+
+        $lines = $request.Split("`r`n")
+        $parts = $lines[0].Split(" ")
+        $method = $parts[0]
+        $path = if ($parts.Length -gt 1) { $parts[1] } else { "/" }
+
+        $body = ""
+        $length = 0
+        foreach ($line in $lines) {
+            if ($line -match '^Content-Length:\s*(\d+)') { $length = [int]$Matches[1] }
+        }
+        if ($length -gt 0) {
+            $headIndex = $request.IndexOf("`r`n`r`n")
+            if ($headIndex -ge 0) {
+                $body = $request.Substring($headIndex + 4)
+                while ($body.Length -lt $length) {
+                    $read = $stream.Read($buffer, 0, $buffer.Length)
+                    if ($read -le 0) { break }
+                    $body += [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+                }
+            }
+        }
+
+        try {
+            if ($path -eq "/" -or $path -eq "/index.html") {
+                Send-Response -Stream $stream -Code 200 -Type "text/html; charset=utf-8" -Body $script:LauncherHtml
+            }
+            elseif ($path -eq "/api/caps") {
+                Send-Json -Stream $stream -Value @{ connections = $false }
+            }
+            elseif ($path -eq "/api/home") {
+                Send-Json -Stream $stream -Value @{ home = $env:USERPROFILE }
+            }
+            elseif ($path -like "/api/games*") {
+                $games = @()
+                try {
+                    $headers = @{ "User-Agent" = "stream-game-installer/$($script:Version)"; "Accept" = "application/vnd.github+json" }
+                    $token = if ($env:GH_TOKEN) { $env:GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { "" }
+                    if ($token) { $headers["Authorization"] = "Bearer $token" }
+                    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases?per_page=100" -Headers $headers -TimeoutSec 60
+                    foreach ($release in $releases) {
+                        $hasManifest = $false; $size = [uint64]0; $count = 0
+                        foreach ($asset in $release.assets) {
+                            $size += [uint64]$asset.size
+                            if ($asset.name -eq "game_installer.json") { $hasManifest = $true }
+                            if ($asset.name -like "game_data.tar.*" -or $asset.name -like "update*") { $count++ }
+                        }
+                        if (-not $hasManifest) { continue }
+                        $games += [ordered]@{
+                            tag = $release.tag_name; name = $release.name; size = $size; parts = $count
+                            updated = $release.published_at
+                            manifest = "https://github.com/$Repository/releases/download/$($release.tag_name)/game_installer.json"
+                        }
+                    }
+                } catch { }
+                Send-Json -Stream $stream -Value @{ repo = $Repository; games = $games }
+            }
+            elseif ($path -like "/api/ls*") {
+                $target = if ($path -match 'path=([^&]*)') { [System.Uri]::UnescapeDataString($Matches[1]) } else { "" }
+                if (-not $target) { $target = $env:USERPROFILE }
+                if (-not (Test-Path -LiteralPath $target -PathType Container)) {
+                    Send-Json -Stream $stream -Value @{ error = "not a folder: $target" }
+                } else {
+                    $resolved = (Resolve-Path -LiteralPath $target).Path
+                    $dirs = @(Get-ChildItem -LiteralPath $resolved -Directory -Force -ErrorAction SilentlyContinue |
+                        Where-Object { -not $_.Name.StartsWith(".") } | Sort-Object Name | ForEach-Object { $_.Name })
+                    $drive = (Get-Item -LiteralPath $resolved).PSDrive
+                    $free = if ($drive) { [uint64]$drive.Free } else { [uint64]0 }
+                    Send-Json -Stream $stream -Value @{ path = $resolved; parent = (Split-Path $resolved -Parent); dirs = $dirs; free = $free }
+                }
+            }
+            elseif ($path -like "/api/space*") {
+                $target = if ($path -match 'path=([^&]*)') { [System.Uri]::UnescapeDataString($Matches[1]) } else { $env:USERPROFILE }
+                $free = [uint64]0
+                try {
+                    $probe = $target
+                    while ($probe -and -not (Test-Path -LiteralPath $probe)) { $probe = Split-Path $probe -Parent }
+                    if ($probe) { $free = [uint64](Get-Item -LiteralPath $probe).PSDrive.Free }
+                } catch { }
+                Send-Json -Stream $stream -Value @{ free = $free }
+            }
+            elseif ($path -eq "/api/install" -and $method -eq "POST") {
+                $request_json = $body | ConvertFrom-Json
+                $manifest = [string]$request_json.manifest
+                $dir = [string]$request_json.dir
+                if (-not $manifest -or -not $dir) {
+                    Send-Json -Stream $stream -Value @{ ok = $false; error = "pick a release and a folder first" }
+                } else {
+                    $total = [uint64]0
+                    try {
+                        $text = (Invoke-WebRequest -Uri $manifest -UseBasicParsing -TimeoutSec 60).Content
+                        $total = [uint64](($text | ConvertFrom-Json).total_uncompressed_bytes)
+                    } catch { }
+                    $host_exe = (Get-Process -Id $PID).Path
+                    $child = Start-Process -FilePath $host_exe -PassThru -WindowStyle Hidden -ArgumentList @(
+                        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath,
+                        "-Mode", "install", "-InputSource", $manifest, "-InstallDir", $dir
+                    )
+                    $state.Child = $child.Id
+                    $state.Dir = $dir
+                    $state.Total = $total
+                    $state.Rate = 0.0
+                    $state.Last = Get-DirSize -Path $dir
+                    $state.LastAt = Get-Date
+                    $state.Error = ""
+                    $state.Done = $false
+                    Send-Json -Stream $stream -Value @{ ok = $true }
+                }
+            }
+            elseif ($path -eq "/api/status") {
+                $running = $false
+                if ($state.Child) {
+                    $proc = Get-Process -Id $state.Child -ErrorAction SilentlyContinue
+                    if ($proc) { $running = $true }
+                    else {
+                        $state.Child = $null
+                        if ($state.Dir -and (Test-Path (Join-Path $state.Dir ".stream-install.json"))) { $state.Done = $true }
+                        else { $state.Error = "the installer stopped" }
+                    }
+                }
+                $bytes = Get-DirSize -Path $state.Dir
+                $now = Get-Date
+                $elapsed = ($now - $state.LastAt).TotalSeconds
+                if ($running -and $elapsed -gt 0.5) {
+                    $instant = ($bytes - $state.Last) / $elapsed
+                    if ($instant -ge 0) { $state.Rate = if ($state.Rate -le 0) { $instant } else { $state.Rate * 0.6 + $instant * 0.4 } }
+                    $state.Last = $bytes
+                    $state.LastAt = $now
+                }
+                Send-Json -Stream $stream -Value @{
+                    running = $running; bytes = $bytes; total = $state.Total; rate = $state.Rate
+                    part = 0; parts = 0; done = $state.Done; error = $state.Error
+                }
+            }
+            elseif ($path -eq "/api/stop" -and $method -eq "POST") {
+                if ($state.Child) { Stop-Process -Id $state.Child -Force -ErrorAction SilentlyContinue }
+                Send-Json -Stream $stream -Value @{ ok = $true }
+            }
+            else {
+                Send-Response -Stream $stream -Code 400 -Type "text/plain" -Body "not found"
+            }
+        } catch {
+            try { Send-Response -Stream $stream -Code 500 -Type "text/plain" -Body "error" } catch { }
+        }
+        $client.Close()
+    }
 }
 
 function Invoke-UpdateCheck {
@@ -1314,7 +1747,12 @@ switch ($Mode) {
     "install" { Invoke-StreamInstall -InputSource $InputSource -InstallDir $InstallDir }
     "speedtest" { Invoke-SpeedTest -InputSource $InputSource }
     "check" { Invoke-UpdateCheck -InputSource $InputSource -InstallDir $InstallDir }
+    "ui" { Invoke-LauncherUi -Repository $Repo -Port $Port }
     default {
+        Invoke-LauncherUi -Repository $Repo -Port $Port
+        exit 0
+    }
+    "menu-cli" {
         $style = Get-Style
         Write-Header -Style $style -Title "Stream Game Installer $($script:Version)" `
             -Details "streaming tar, no archive on disk"
