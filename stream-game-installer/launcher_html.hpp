@@ -196,7 +196,8 @@ async function updateSpace() {
 
 async function install() {
   if (!selected) return;
-  const body = {tag: selected.tag, dir: $("dir").value.trim(), connections: +$("connections").value, force: $("mode").value === "force"};
+  const body = {tag: selected.tag, manifest: selected.manifest, dir: $("dir").value.trim(),
+                connections: +$("connections").value, force: $("mode").value === "force"};
   $("go").disabled = true; $("stop").disabled = false;
   const r = await fetch("/api/install", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
   if (!r.ok) { $("state").textContent = r.error || "Could not start"; $("state").className = "state bad"; $("go").disabled = false; $("stop").disabled = true; return; }
