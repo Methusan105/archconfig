@@ -235,7 +235,8 @@ async function install() {
 function startPolling() {
   clearInterval(poll);
   poll = setInterval(async () => {
-    const s = await fetch("/api/status").then(r => r.json()).catch(() => null);
+    const dir = encodeURIComponent($("dir").value.trim());
+    const s = await fetch("/api/status?dir=" + dir).then(r => r.json()).catch(() => null);
     if (!s) return;
     if (s.running) {
       paused = !!s.paused;
@@ -257,7 +258,8 @@ function startPolling() {
 }
 
 async function refreshConsole() {
-  const r = await fetch("/api/log?tail=60").then(r => r.json()).catch(() => null);
+  const r = await fetch("/api/log?tail=60&dir=" + encodeURIComponent($("dir").value.trim()))
+              .then(r => r.json()).catch(() => null);
   if (!r || !r.lines) return;
   const el = $("console");
   const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;

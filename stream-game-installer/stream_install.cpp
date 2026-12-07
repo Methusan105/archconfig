@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.0";
+constexpr const char* kVersion = "5.23.1";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1282,6 +1282,9 @@ void serve_client(int fd, const std::string& method, const std::string& path,
     };
     auto respond_json = [&](const json& value) { respond(200, "application/json", value.dump()); };
 
+    const std::string asked_dir = query_value(path, "dir");
+    const std::string watch_dir = asked_dir.empty() ? state.dir : asked_dir;
+
     if (method == "GET" && (path == "/" || path == "/index.html")) {
         respond(200, "text/html; charset=utf-8", kLauncherHtml);
         return;
@@ -1290,11 +1293,11 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         respond_json({{"repo", repo}, {"games", list_games(curl, repo, token)}});
         return;
     }
-    if (path == "/api/caps") {
+    if (path.rfind("/api/caps", 0) == 0) {
         respond_json({{"connections", true}, {"pause", true}, {"port", 0}});
         return;
     }
-    if (path == "/api/home") {
+    if (path.rfind("/api/home", 0) == 0) {
         const char* home = std::getenv("HOME");
         respond_json({{"home", home != nullptr ? home : ""}});
         return;
@@ -1327,7 +1330,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         respond_json(pick_folder(home != nullptr ? home : "/"));
         return;
     }
-    if (path == "/api/install" && method == "POST") {
+    if (path.rfind("/api/install", 0) == 0 && method == "POST") {
         json request;
         try { request = json::parse(body); } catch (const json::exception&) {
             respond_json({{"ok", false}, {"error", "bad request"}});
@@ -1395,7 +1398,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         respond_json({{"ok", true}});
         return;
     }
-    if ((path == "/api/pause" || path == "/api/resume") && method == "POST") {
+    if ((path.rfind("/api/pause", 0) == 0 || path.rfind("/api/resume", 0) == 0) && method == "POST") {
         const bool pause = path == "/api/pause";
         if (state.child > 0) {
             kill(state.child, pause ? SIGSTOP : SIGCONT);
@@ -1404,7 +1407,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         respond_json({{"ok", true}, {"paused", state.paused}});
         return;
     }
-    if (path == "/api/stop" && method == "POST") {
+    if (path.rfind("/api/stop", 0) == 0 && method == "POST") {
         if (state.child > 0) {
             std::cout << "  [launcher] stopping the installer" << std::endl;
             kill(state.child, SIGTERM);
@@ -1418,8 +1421,8 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         if (!tail.empty()) want = std::min<size_t>(400, std::strtoul(tail.c_str(), nullptr, 10));
 
         json lines = json::array();
-        if (!state.dir.empty()) {
-            std::ifstream in(fs::path(state.dir) / ".stream-install.log");
+        if (!watch_dir.empty()) {
+            std::ifstream in(fs::path(watch_dir) / ".stream-install.log");
             std::string all((std::istreambuf_iterator<char>(in)),
                             std::istreambuf_iterator<char>());
             for (char& c : all) {
@@ -1442,7 +1445,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         respond_json({{"lines", lines}});
         return;
     }
-    if (path == "/api/status") {
+    if (path.rfind("/api/status", 0) == 0) {
         bool running = false;
         if (state.child > 0) {
             int status = 0;
@@ -1461,10 +1464,10 @@ void serve_client(int fd, const std::string& method, const std::string& path,
             }
         }
 
-        uint64_t bytes = state.dir.empty() ? 0 : directory_bytes(state.dir);
+        uint64_t bytes = watch_dir.empty() ? 0 : directory_bytes(watch_dir);
         uint64_t published_total = 0;
-        if (!state.dir.empty()) {
-            std::ifstream progress(fs::path(state.dir) / ".stream-install.progress");
+        if (!watch_dir.empty()) {
+            std::ifstream progress(fs::path(watch_dir) / ".stream-install.progress");
             std::string line;
             while (std::getline(progress, line)) {
                 if (line.rfind("downloaded ", 0) == 0) {
@@ -1492,7 +1495,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         int part = 0;
         int parts = 0;
         {
-            std::ifstream in(fs::path(state.dir) / ".stream-install.state");
+            std::ifstream in(fs::path(watch_dir) / ".stream-install.state");
             std::string line;
             while (std::getline(in, line)) {
                 if (line.rfind("part ", 0) == 0) part = std::atoi(line.c_str() + 5);
