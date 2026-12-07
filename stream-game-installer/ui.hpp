@@ -147,12 +147,24 @@ public:
         if (bar_width < 6) bar_width = 6;
         if (bar_width > 44) bar_width = 44;
 
-        const int filled = static_cast<int>(fraction * bar_width);
         std::string bar;
         if (style_.unicode) {
-            for (int i = 0; i < filled; ++i) bar += "█";
-            for (int i = filled; i < bar_width; ++i) bar += "░";
+            // A 22-cell bar only moves once every 4.5%, so a sub-cell glyph carries
+            // the remainder and the bar starts moving from the first byte.
+            const double exact = fraction * bar_width;
+            const int filled = static_cast<int>(exact);
+            static const char* const partial[] = {"",    "\xe2\x96\x8f", "\xe2\x96\x8e",
+                                                  "\xe2\x96\x8d", "\xe2\x96\x8c", "\xe2\x96\x8b",
+                                                  "\xe2\x96\x8a", "\xe2\x96\x89"};
+            int remainder = static_cast<int>((exact - filled) * 8.0 + 0.5);
+            if (remainder > 7) remainder = 7;
+            for (int i = 0; i < filled; ++i) bar += "\xe2\x96\x88";
+            if (filled < bar_width) bar += partial[remainder];
+            for (int i = filled + (remainder > 0 ? 1 : 0); i < bar_width; ++i) {
+                bar += "\xe2\x96\x91";
+            }
         } else {
+            const int filled = static_cast<int>(fraction * bar_width);
             for (int i = 0; i < filled; ++i) bar += "#";
             for (int i = filled; i < bar_width; ++i) bar += "-";
         }
