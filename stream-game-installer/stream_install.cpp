@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.3";
+constexpr const char* kVersion = "5.23.4";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1355,17 +1355,10 @@ void serve_client(int fd, const std::string& method, const std::string& path,
             } catch (const json::exception&) { }
         }
 
-        const fs::path log_path = fs::path(dir) / ".stream-install.log";
         const pid_t pid = fork();
         if (pid == 0) {
-            // The page shows this file as its console: the installer's own output,
-            // including its progress line, rather than a second-hand summary.
-            const int log_fd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-            if (log_fd >= 0) {
-                dup2(log_fd, STDOUT_FILENO);
-                dup2(log_fd, STDERR_FILENO);
-                close(log_fd);
-            }
+            // The child keeps the launcher's stdout and stderr, so the installer's
+            // own progress line is what the terminal that started the window shows.
             std::string arg_connections = std::to_string(connections);
             if (force) {
                 execl("/proc/self/exe", "stream_install", "--connections", arg_connections.c_str(),
@@ -1382,7 +1375,8 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         }
 
         std::cout << "\n  [launcher] installing " << request.value("tag", std::string()) << " into "
-                  << dir << "\n  [launcher] progress below is the installer's own:" << std::endl;
+                  << dir << "\n  [launcher] the installer's own progress follows below"
+                  << std::endl;
         state.child = pid;
         state.dir = dir;
         state.tag = request.value("tag", std::string());
