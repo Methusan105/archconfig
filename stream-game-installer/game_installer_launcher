@@ -1,0 +1,94 @@
+#!/bin/bash
+set -uo pipefail
+
+if [[ -t 1 ]] && [[ "${TERM:-}" != "dumb" ]] && [[ -z "${NO_COLOR:-}" ]]; then
+  bold=$'\033[1m'
+  dim=$'\033[2m'
+  cyan=$'\033[1;36m'
+  green=$'\033[1;32m'
+  red=$'\033[1;31m'
+  reset=$'\033[0m'
+else
+  bold=""; dim=""; cyan=""; green=""; red=""; reset=""
+fi
+
+case "${LC_ALL:-}${LC_CTYPE:-}${LANG:-}" in
+  *UTF-8* | *utf-8* | *utf8* | *UTF8*) unicode=1 ;;
+  *) unicode=0 ;;
+esac
+
+if (( unicode )); then
+  tl="╭"; tr="╮"; bl="╰"; br="╯"; h="─"; v="│"; dot="·"; arrow="→"
+else
+  tl="+"; tr="+"; bl="+"; br="+"; h="-"; v="|"; dot="-"; arrow="->"
+fi
+
+pause() {
+  [[ -t 0 ]] || return 0
+  echo
+  read -rp "  ${dim}Press Enter to close${reset} " _
+}
+
+interior=42
+
+rule() {
+  local out=""
+  while (( ${#out} < interior )); do out+="$h"; done
+  printf '%s' "$out"
+}
+
+row() {
+  local plain="$1" tint="${2:-}"
+  local pad=$(( interior - 2 - ${#plain} ))
+  (( pad < 0 )) && pad=0
+  printf '  %s  %s%s%s%*s%s\n' "$v" "$tint" "$plain" "${tint:+$reset}" "$pad" "" "$v"
+}
+
+banner() {
+  printf '  %s%s%s\n' "$tl" "$(rule)" "$tr"
+  row "Stream Game Installer" "$bold"
+  row "streaming tar, no archive on disk" "$dim"
+  printf '  %s%s%s\n\n' "$bl" "$(rule)" "$br"
+}
+
+run_tool() {
+  local tool="$1"
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    printf '  %smissing binary%s %s\n' "$red" "$reset" "$tool" >&2
+    return 1
+  fi
+  "$tool" "${@:2}"
+}
+
+main() {
+  local choice="${1:-}"
+
+  if [[ -z "$choice" ]]; then
+    banner
+    printf '  %s1%s  Pack a game folder into split parts\n' "$cyan" "$reset"
+    printf '  %s2%s  Install by streaming %s resumable\n' "$cyan" "$reset" "$dot"
+    printf '\n  %sChoose%s [1/2] ' "$dim" "$reset"
+    read -r choice
+    echo
+  fi
+
+  case "$choice" in
+    1) run_tool pack_game ;;
+    2)
+      if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+        printf '  %s%s%s private repositories need %sGH_TOKEN%s set\n\n' \
+          "$dim" "$dot" "$reset" "$cyan" "$reset"
+      fi
+      run_tool stream_install
+      ;;
+    *)
+      printf '  %sunknown choice%s %s\n' "$red" "$reset" "$choice" >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
+status=$?
+(( $# == 0 )) && pause
+exit "$status"

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Stream Game Installer
+Comment=Pack game folders and stream-install them with zero disk cache
+Exec=game_installer_launcher
+Icon=utilities-terminal
+Terminal=true
+Categories=Utility;
+Keywords=game;install;stream;pack;tar;
