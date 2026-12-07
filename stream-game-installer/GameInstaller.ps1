@@ -77,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.20.0"
+$script:Version = "5.20.1"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -560,15 +560,17 @@ async function load() {
 
 function render(filter) {
   const q = (filter || "").toLowerCase();
-  const shown = games.filter(g => !q || (g.name || "").toLowerCase().includes(q) || (g.tag || "").toLowerCase().includes(q));
-  $("count").textContent = `${shown.length} of ${games.length} releases`;
+  // Only releases carrying a game_installer.json are installable; everything else
+  // in the repo is filtered out rather than shown greyed.
+  const installable = games.filter(g => g.installable);
+  const shown = installable.filter(g => !q || (g.name || "").toLowerCase().includes(q) || (g.tag || "").toLowerCase().includes(q));
+  $("count").textContent = `${shown.length} of ${installable.length} games`;
   $("games").innerHTML = shown.length ? shown.map(g => `
       <div class="card ${g.installable ? "" : "off"}" data-tag="${g.tag}">
         <h3 title="${g.name}">${g.name}</h3>
         <div class="meta">
           <span class="tag">${g.tag}</span>
-          ${g.installable ? `<span>${fmt(g.size)}</span><span>${g.parts} parts</span>`
-                          : '<span>no game_installer.json</span>'}
+          <span>${fmt(g.size)}</span><span>${g.parts} parts</span>
           ${g.updated ? `<span>${g.updated.slice(0,10)}</span>` : ""}
         </div>
       </div>`).join("") : '<div class="state">Nothing matches that search.</div>';
