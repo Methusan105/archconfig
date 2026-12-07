@@ -36,11 +36,10 @@ button.primary:disabled{opacity:.45;cursor:not-allowed}
 button.danger{color:var(--bad);border-color:var(--bad)}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
 .bar{height:14px;border-radius:99px;background:var(--panel2);overflow:hidden;margin-top:10px;border:1px solid var(--line)}
-.bar>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 60%,#fff));
-  transition:width .35s ease;background-size:24px 24px}
-.bar.live>div{animation:stripe 1s linear infinite;
-  background-image:linear-gradient(45deg,rgba(255,255,255,.22) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.22) 50%,rgba(255,255,255,.22) 75%,transparent 75%,transparent)}
-@keyframes stripe{from{background-position:0 0}to{background-position:24px 0}}
+.bar>div{height:100%;width:0;background:var(--accent);transition:width .35s ease}
+.bar.live>div{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.16) 0 9px,transparent 9px 18px);
+  animation:stripe 1s linear infinite}
+@keyframes stripe{from{background-position:0 0}to{background-position:25.4px 0}}
 .figures{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
 .figures div{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
 .figures span{display:block;font-size:11px;color:var(--dim);letter-spacing:.04em;text-transform:uppercase}
@@ -238,9 +237,9 @@ function startPolling() {
     if (s.running) {
       const eta = s.rate > 0 && s.total > s.bytes ? (s.total - s.bytes) / s.rate : 0;
       const hh = Math.floor(eta / 3600), mm = Math.floor(eta % 3600 / 60), ss = Math.floor(eta % 60);
-      $("state").textContent = `${pct.toFixed(1)}% of ${fmt(s.total)}`;
+      $("state").textContent = `${pct.toFixed(1)}% of ${fmt(s.total)}` + (s.rate > 0 ? "" : "  ·  waiting for data…");
       $("f-done").textContent = fmt(s.bytes);
-      $("f-rate").textContent = s.rate > 0 ? (s.rate/1e6).toFixed(1) + " MB/s" : "—";
+      $("f-rate").textContent = s.rate > 0 ? (s.rate/1e6).toFixed(1) + " MB/s" : "0.0 MB/s";
       $("f-eta").textContent = eta > 0
         ? `${hh}:${String(mm).padStart(2,"0")}:${String(ss).padStart(2,"0")}` : "—";
       $("stats").textContent = s.part ? `part ${s.part}${s.parts ? " of " + s.parts : ""}` : "";
