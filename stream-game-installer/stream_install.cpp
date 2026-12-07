@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.19.1";
+constexpr const char* kVersion = "5.20.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -993,9 +993,8 @@ json list_games(CURL* curl, const std::string& repo, const std::string& token) {
             if (name == "game_installer.json") has_manifest = true;
             if (name.rfind("game_data.tar.", 0) == 0 || name.rfind("update", 0) == 0) ++parts;
         }
-        if (!has_manifest) continue;
-
         games.push_back({
+            {"installable", has_manifest},
             {"tag", tag},
             {"name", release.value("name", tag)},
             {"size", size},

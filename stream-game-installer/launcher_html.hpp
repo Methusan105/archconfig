@@ -18,6 +18,9 @@ main{display:grid;grid-template-columns:1fr 360px;gap:18px;padding:18px 22px;max
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;cursor:pointer;transition:border-color .12s,transform .12s}
 .card:hover{border-color:var(--accent);transform:translateY(-1px)}
 .card.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.card.off{opacity:.45;cursor:not-allowed}
+.card.off:hover{border-color:var(--line);transform:none}
+.card.off .meta{color:var(--dim)}
 .card h3{margin:0 0 6px;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .meta{color:var(--dim);font-size:12.5px;display:flex;gap:10px;flex-wrap:wrap}
 .tag{background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:11.5px;color:var(--dim)}
@@ -49,6 +52,10 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 </header>
 <main>
   <section>
+    <div class="row" style="margin-bottom:12px">
+      <input type="text" id="search" placeholder="Search releases…" autocomplete="off" style="flex:1">
+      <span class="hint" id="count" style="align-self:center"></span>
+    </div>
     <div class="games" id="games"><div class="state"><span class="spin"></span>Loading releases…</div></div>
   </section>
   <aside>
@@ -112,18 +119,28 @@ async function load() {
     games = r.games || [];
     $("repo").textContent = r.repo || "games-and-programs";
     if (!games.length) { $("games").innerHTML = '<div class="state">No releases with a manifest found.</div>'; return; }
-    $("games").innerHTML = games.map(g => `
-      <div class="card" data-tag="${g.tag}">
+    render("");
+  } catch (e) { $("games").innerHTML = '<div class="state bad">Could not reach the installer backend.</div>'; }
+}
+
+function render(filter) {
+  const q = (filter || "").toLowerCase();
+  const shown = games.filter(g => !q || (g.name || "").toLowerCase().includes(q) || (g.tag || "").toLowerCase().includes(q));
+  $("count").textContent = `${shown.length} of ${games.length} releases`;
+  $("games").innerHTML = shown.length ? shown.map(g => `
+      <div class="card ${g.installable ? "" : "off"}" data-tag="${g.tag}">
         <h3 title="${g.name}">${g.name}</h3>
         <div class="meta">
           <span class="tag">${g.tag}</span>
-          <span>${fmt(g.size)}</span>
-          <span>${g.parts} parts</span>
+          ${g.installable ? `<span>${fmt(g.size)}</span><span>${g.parts} parts</span>`
+                          : '<span>no game_installer.json</span>'}
           ${g.updated ? `<span>${g.updated.slice(0,10)}</span>` : ""}
         </div>
-      </div>`).join("");
-    document.querySelectorAll(".card").forEach(c => c.onclick = () => pick(c.dataset.tag));
-  } catch (e) { $("games").innerHTML = '<div class="state bad">Could not reach the installer backend.</div>'; }
+      </div>`).join("") : '<div class="state">Nothing matches that search.</div>';
+  document.querySelectorAll(".card").forEach(c => {
+    const g = games.find(x => x.tag === c.dataset.tag);
+    if (g && g.installable) c.onclick = () => pick(g.tag);
+  });
 }
 
 function pick(tag) {
@@ -214,6 +231,7 @@ fetch("/api/caps").then(r => r.json()).then(c => {
   }
 }).catch(() => {});
 
+$("search").oninput = (e) => render(e.target.value);
 $("refresh").onclick = load;
 $("browse").onclick = browse;
 $("go").onclick = install;

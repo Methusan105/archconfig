@@ -77,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.19.1"
+$script:Version = "5.20.0"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -453,6 +453,9 @@ main{display:grid;grid-template-columns:1fr 360px;gap:18px;padding:18px 22px;max
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;cursor:pointer;transition:border-color .12s,transform .12s}
 .card:hover{border-color:var(--accent);transform:translateY(-1px)}
 .card.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.card.off{opacity:.45;cursor:not-allowed}
+.card.off:hover{border-color:var(--line);transform:none}
+.card.off .meta{color:var(--dim)}
 .card h3{margin:0 0 6px;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .meta{color:var(--dim);font-size:12.5px;display:flex;gap:10px;flex-wrap:wrap}
 .tag{background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:11.5px;color:var(--dim)}
@@ -484,6 +487,10 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 </header>
 <main>
   <section>
+    <div class="row" style="margin-bottom:12px">
+      <input type="text" id="search" placeholder="Search releases…" autocomplete="off" style="flex:1">
+      <span class="hint" id="count" style="align-self:center"></span>
+    </div>
     <div class="games" id="games"><div class="state"><span class="spin"></span>Loading releases…</div></div>
   </section>
   <aside>
@@ -547,18 +554,28 @@ async function load() {
     games = r.games || [];
     $("repo").textContent = r.repo || "games-and-programs";
     if (!games.length) { $("games").innerHTML = '<div class="state">No releases with a manifest found.</div>'; return; }
-    $("games").innerHTML = games.map(g => `
-      <div class="card" data-tag="${g.tag}">
+    render("");
+  } catch (e) { $("games").innerHTML = '<div class="state bad">Could not reach the installer backend.</div>'; }
+}
+
+function render(filter) {
+  const q = (filter || "").toLowerCase();
+  const shown = games.filter(g => !q || (g.name || "").toLowerCase().includes(q) || (g.tag || "").toLowerCase().includes(q));
+  $("count").textContent = `${shown.length} of ${games.length} releases`;
+  $("games").innerHTML = shown.length ? shown.map(g => `
+      <div class="card ${g.installable ? "" : "off"}" data-tag="${g.tag}">
         <h3 title="${g.name}">${g.name}</h3>
         <div class="meta">
           <span class="tag">${g.tag}</span>
-          <span>${fmt(g.size)}</span>
-          <span>${g.parts} parts</span>
+          ${g.installable ? `<span>${fmt(g.size)}</span><span>${g.parts} parts</span>`
+                          : '<span>no game_installer.json</span>'}
           ${g.updated ? `<span>${g.updated.slice(0,10)}</span>` : ""}
         </div>
-      </div>`).join("");
-    document.querySelectorAll(".card").forEach(c => c.onclick = () => pick(c.dataset.tag));
-  } catch (e) { $("games").innerHTML = '<div class="state bad">Could not reach the installer backend.</div>'; }
+      </div>`).join("") : '<div class="state">Nothing matches that search.</div>';
+  document.querySelectorAll(".card").forEach(c => {
+    const g = games.find(x => x.tag === c.dataset.tag);
+    if (g && g.installable) c.onclick = () => pick(g.tag);
+  });
 }
 
 function pick(tag) {
@@ -570,10 +587,16 @@ function pick(tag) {
   $("go").disabled = false;
   updateSpace();
 }
-const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\\\Games\\\\" : (window.HOME_HINT || "~/Games/")) + name.replace(/[\\/:*?"<>|]/g, "");
+const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\Games\\" : (window.HOME_HINT || "~/Games/")) + name.replace(/[\/:*?"<>|]/g, "");
 
 let mcurrent = "";
-async function browse() { await openDir($("dir").value.trim() || ""); $("modal").style.display = "flex"; }
+async function browse() {
+  // Native chooser when the OS has one; the in-page browser otherwise.
+  const r = await fetch("/api/pick-folder", {method:"POST"}).then(r => r.json()).catch(() => ({}));
+  if (r.path) { $("dir").value = r.path; updateSpace(); return; }
+  await openDir($("dir").value.trim() || "");
+  $("modal").style.display = "flex";
+}
 async function openDir(p) {
   const r = await fetch("/api/ls?path=" + encodeURIComponent(p)).then(r => r.json()).catch(() => null);
   if (!r || r.error) { $("mlist").innerHTML = `<div class="state bad" style="padding:14px">${(r && r.error) || "cannot read that folder"}</div>`; return; }
@@ -584,9 +607,9 @@ async function openDir(p) {
     ? r.dirs.map(d => `<div class="row-item" data-d="${d}" style="padding:9px 16px;cursor:pointer;border-bottom:1px solid var(--line)">${d}</div>`).join("")
     : '<div class="hint" style="padding:14px 16px">No subfolders — you can use this one.</div>';
   document.querySelectorAll("#mlist .row-item").forEach(el =>
-    el.onclick = () => openDir(mcurrent.replace(/[\\/]$/, "") + "/" + el.dataset.d));
+    el.onclick = () => openDir(mcurrent.replace(/[\/]$/, "") + "/" + el.dataset.d));
 }
-$("mup").onclick = () => openDir(mcurrent.replace(/[\\/][^\\/]*$/, "") || "/");
+$("mup").onclick = () => openDir(mcurrent.replace(/[\/][^\/]*$/, "") || "/");
 $("mclose").onclick = () => { $("modal").style.display = "none"; };
 $("muse").onclick = () => { $("dir").value = mcurrent; $("modal").style.display = "none"; updateSpace(); };
 
@@ -643,13 +666,14 @@ fetch("/api/caps").then(r => r.json()).then(c => {
   }
 }).catch(() => {});
 
+$("search").oninput = (e) => render(e.target.value);
 $("refresh").onclick = load;
 $("browse").onclick = browse;
 $("go").onclick = install;
 $("stop").onclick = stop;
 $("dir").onchange = updateSpace;
 load();
-fetch("/api/home").then(r => r.json()).then(r => { if (r.home && !$("dir").value) $("dir").value = r.home + (navigator.userAgent.includes("Win") ? "\\\\Games" : "/Games"); }).catch(() => {});
+fetch("/api/home").then(r => r.json()).then(r => { if (r.home && !$("dir").value) $("dir").value = r.home + (navigator.userAgent.includes("Win") ? "\\Games" : "/Games"); }).catch(() => {});
 </script>
 </body></html>
 
@@ -759,8 +783,8 @@ function Invoke-LauncherUi {
                             if ($asset.name -eq "game_installer.json") { $hasManifest = $true }
                             if ($asset.name -like "game_data.tar.*" -or $asset.name -like "update*") { $count++ }
                         }
-                        if (-not $hasManifest) { continue }
                         $games += [ordered]@{
+                            installable = $hasManifest
                             tag = $release.tag_name; name = $release.name; size = $size; parts = $count
                             updated = $release.published_at
                             manifest = "https://github.com/$Repository/releases/download/$($release.tag_name)/game_installer.json"
