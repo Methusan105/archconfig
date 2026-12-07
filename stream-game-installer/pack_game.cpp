@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <atomic>
+#include <map>
+#include <set>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -23,7 +25,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.4.0";
+constexpr const char* kVersion = "5.5.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -51,7 +53,8 @@ std::string shell_quote(const std::string& value) {
 }
 
 int run_command(const std::string& command) {
-    int status = std::system(command.c_str());
+    const std::string with_pipefail = "set -o pipefail; " + command;
+    int status = std::system(("bash -c " + shell_quote(with_pipefail)).c_str());
     if (status == -1 || !WIFEXITED(status)) return -1;
     return WEXITSTATUS(status);
 }
@@ -139,9 +142,13 @@ json build_structure(const fs::path& game_path, uint64_t& total_bytes, json& sym
         if (!entry.is_regular_file(ec)) continue;
         const uint64_t size = entry.file_size(ec);
         if (ec) continue;
+        const auto modified = fs::last_write_time(entry.path(), ec);
+        const uint64_t mtime = ec ? 0 : static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(modified.time_since_epoch()).count());
         entries.push_back({
             {"relative_path", relative_to(entry.path(), game_path)},
             {"size_bytes", size},
+            {"mtime", mtime},
         });
         total_bytes += size;
     }
@@ -160,6 +167,49 @@ void remove_stale_parts(const fs::path& out_path) {
         const std::string name = entry.path().filename().string();
         if (name.rfind(kPartPrefix, 0) == 0) fs::remove(entry.path());
     }
+}
+
+struct PreviousEntry {
+    uint64_t size = 0;
+    bool has_mtime = false;
+    uint64_t mtime = 0;
+};
+
+std::map<std::string, PreviousEntry> load_previous(
+    const fs::path& path, json& raw, std::map<std::string, std::string>& previous_links) {
+    std::ifstream in(path);
+    if (!in) fail("cannot read update base manifest " + path.string());
+    try {
+        in >> raw;
+    } catch (const json::exception& error) {
+        fail(std::string("update base manifest is not valid JSON: ") + error.what());
+    }
+
+    std::map<std::string, PreviousEntry> entries;
+    const auto listed = raw.find("structure");
+    if (listed != raw.end() && listed->is_array()) {
+        for (const auto& item : *listed) {
+            PreviousEntry entry;
+            entry.size = item.value("size_bytes", uint64_t {0});
+            if (item.contains("mtime")) {
+                entry.has_mtime = true;
+                entry.mtime = item.value("mtime", uint64_t {0});
+            }
+            const std::string relative = item.value("relative_path", std::string());
+            if (!relative.empty()) entries[relative] = entry;
+        }
+    }
+
+    const auto links = raw.find("symlinks");
+    if (links != raw.end() && links->is_array()) {
+        for (const auto& link : *links) {
+            const std::string relative = link.value("relative_path", std::string());
+            if (relative.empty()) continue;
+            entries[relative] = PreviousEntry {};
+            previous_links[relative] = link.value("target", std::string());
+        }
+    }
+    return entries;
 }
 
 json collect_parts(const fs::path& out_path, uint64_t& archive_bytes) {
@@ -185,23 +235,40 @@ json collect_parts(const fs::path& out_path, uint64_t& archive_bytes) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    std::string update_from;
+    std::vector<std::string> positional;
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (arg == "--update-from") {
+            if (i + 1 >= argc) fail("--update-from needs the previous game_installer.json");
+            update_from = argv[++i];
+            continue;
+        }
+        if (arg.rfind("--update-from=", 0) == 0) {
+            update_from = arg.substr(std::strlen("--update-from="));
+            continue;
+        }
         if (arg == "--version") {
             std::cout << "pack_game " << kVersion << std::endl;
             return 0;
         }
         if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: pack_game [GAME_DIR] [OUTPUT_DIR] [PART_SIZE_MB]\n"
-                      << "Packs GAME_DIR into split tar parts plus game_installer.json.\n";
+            std::cout << "Usage: pack_game [--update-from PREV.json] [GAME_DIR] [OUTPUT_DIR] [PART_SIZE_MB]\n"
+                      << "Packs GAME_DIR into split tar parts plus game_installer.json.\n\n"
+                      << "--update-from  diff against a previous manifest and pack only files that\n"
+                      << "               changed or appeared, plus a list of files to delete. The\n"
+                      << "               result installs over an existing copy of the game.\n";
             return 0;
         }
+        positional.push_back(arg);
     }
 
     try {
-        std::string game_dir = (argc >= 2) ? argv[1] : "";
-        std::string output_dir = (argc >= 3) ? argv[2] : "";
-        int part_size_mb = (argc >= 4) ? std::atoi(argv[3]) : kDefaultPartSizeMb;
+        std::string game_dir = positional.size() >= 1 ? positional[0] : "";
+        std::string output_dir = positional.size() >= 2 ? positional[1] : "";
+        int part_size_mb = positional.size() >= 3 ? std::atoi(positional[2].c_str())
+                                                  : kDefaultPartSizeMb;
 
         if (game_dir.empty()) game_dir = prompt("Enter path to game folder: ");
         if (game_dir.empty()) fail("no game folder given");
@@ -235,15 +302,81 @@ int main(int argc, char* argv[]) {
 
         remove_stale_parts(out_path);
 
+        const bool patch_mode = !update_from.empty();
+        std::vector<std::string> changed;
+        json removed = json::array();
+        std::string update_base = "unknown";
+
+        if (patch_mode) {
+            json previous;
+            std::map<std::string, std::string> previous_links;
+            const auto before = load_previous(fs::absolute(expand_tilde(update_from)), previous,
+                                              previous_links);
+            update_base = previous.value("created_utc", std::string("unknown"));
+
+            std::set<std::string> current;
+            for (const auto& item : structure) {
+                const std::string relative = item["relative_path"];
+                current.insert(relative);
+                const auto found = before.find(relative);
+                if (found == before.end()) {
+                    changed.push_back(relative);
+                    continue;
+                }
+                if (found->second.size != item["size_bytes"].get<uint64_t>()) {
+                    changed.push_back(relative);
+                    continue;
+                }
+                if (found->second.has_mtime &&
+                    found->second.mtime != item["mtime"].get<uint64_t>()) {
+                    changed.push_back(relative);
+                }
+            }
+            for (const auto& link : symlinks) {
+                const std::string relative = link["relative_path"];
+                current.insert(relative);
+                const auto found = previous_links.find(relative);
+                if (found == previous_links.end() ||
+                    found->second != link["target"].get<std::string>()) {
+                    changed.push_back(relative);
+                }
+            }
+            for (const auto& [relative, entry] : before) {
+                (void)entry;
+                if (current.find(relative) == current.end()) removed.push_back(relative);
+            }
+
+            std::cout << "\nUpdate pack: " << changed.size() << " changed or new, "
+                      << removed.size() << " removed\n";
+        }
+
         const fs::path prefix = out_path / kPartPrefix;
-        const std::string command =
-            "tar -cf - -b 512 --numeric-owner -C " + shell_quote(game_path.string()) +
-            " . | split -d -a 4 -b " + part_size + " - " + shell_quote(prefix.string());
+        const fs::path file_list = out_path / ".pack_filelist";
+
+        std::string command;
+        if (patch_mode) {
+            std::ofstream list(file_list, std::ios::binary | std::ios::trunc);
+            if (!list) fail("cannot write the file list");
+            for (const std::string& relative : changed) {
+                list.write(relative.data(), static_cast<std::streamsize>(relative.size()));
+                list.put('\0');
+            }
+            list.close();
+
+            command = "tar -cf - -b 512 --numeric-owner -C " +
+                      shell_quote(game_path.string()) + " --null -T " +
+                      shell_quote(file_list.string()) + " | split -d -a 4 -b " + part_size +
+                      " - " + shell_quote(prefix.string());
+        } else {
+            command = "tar -cf - -b 512 --numeric-owner -C " + shell_quote(game_path.string()) +
+                      " . | split -d -a 4 -b " + part_size + " - " + shell_quote(prefix.string());
+        }
 
         Spinner spinner(style, "archiving in " + part_size + " parts");
         spinner.start();
         const int archiving = run_command(command);
         spinner.stop();
+        if (patch_mode) fs::remove(file_list);
         if (archiving != 0) fail("tar/split failed, no usable archive was produced");
 
         uint64_t archive_bytes = 0;
@@ -251,7 +384,10 @@ int main(int argc, char* argv[]) {
         if (archive_parts.empty()) fail("no archive parts were produced");
 
         const json manifest = {
-            {"format", 2},
+            {"format", 4},
+            {"patch", patch_mode},
+            {"update_base", update_base},
+            {"removed", removed},
             {"game_title", game_title},
             {"created_utc", utc_timestamp()},
             {"total_uncompressed_bytes", total_bytes},

@@ -170,6 +170,47 @@ Notes:
   unpacked size.
 - Sources are checksummed in `PKGBUILD`; run `updpkgsums` after editing any of
   them.
+### Shipping an update
+
+A game update is a patch pack: only the files that changed or appeared, plus the
+list of files the new version no longer has.
+
+```bash
+# once, from a tree that is already at the new version
+pack_game --update-from old/game_installer.json ~/Games/SomeGame ~/Games/patch 2000
+stream_install <patch release URL> ~/Games/SomeGame
+```
+
+Applying it over an existing install extracts the changed files and deletes the
+ones listed in `removed`; nothing else is touched. Deletions are the point —
+without them an update leaves stale files that the game may still load.
+
+**When a vendor patches in a chain** (each patch needing the exact previous
+build, as with FH6's `v498.592 ← B26422872` style updates), you do not need to
+mirror the chain. Patch the install once on one machine until it is current,
+then:
+
+- `pack_game` the finished tree for anyone who needs a full install, and
+- `pack_game --update-from <base manifest>` once per base version you want to
+  support, always from that same finished tree.
+
+Each delta is computed from the *new* tree against the base manifest's recorded
+size and mtime, so a base only needs its `game_installer.json` kept — not the
+base files, and not the vendor's intermediate patch binaries. The trade-off is
+that a delta carries whole changed files rather than byte-level diffs, so a 2 GB
+changed bundle costs 2 GB, where the vendor's binary patch might be 500 MB. In
+exchange it is one download, resumable, and verifiable against the manifest.
+
+### Is there an update?
+
+```bash
+stream_install --check <release URL> ~/Games/SomeGame
+```
+
+Prints `UP-TO-DATE` (exit 0), `UPDATE-AVAILABLE` (exit 1), or says it has no
+record (exit 3). The installer writes `.stream-install.json` into the target on
+every successful run, so a cron job or scheduled task can branch on that.
+
 - An interrupted run leaves `.stream-install.state` in the target directory.
   Rerunning the same command resumes there instead of starting over: the state
   only ever points at a tar member boundary, which is why the client has to

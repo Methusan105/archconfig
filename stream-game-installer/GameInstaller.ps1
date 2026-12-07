@@ -50,13 +50,14 @@
 #>
 
 param(
-    [ValidateSet("menu", "pack", "install", "speedtest")]
+    [ValidateSet("menu", "pack", "install", "speedtest", "check")]
     [string]$Mode = "menu",
     [string]$GameDir,
     [string]$OutputDir,
     [int]$PartSizeMb = 2000,
     [string]$InputSource,
     [string]$InstallDir,
+    [string]$UpdateFrom,
     [string]$TarPath = "tar.exe"
 )
 
@@ -68,7 +69,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.4.0"
+$script:Version = "5.5.0"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -317,6 +318,135 @@ function Clear-ResumePoint {
     try { Remove-Item -Path (Get-StatePath $TargetPath) -Force -ErrorAction SilentlyContinue } catch { }
 }
 
+# ConvertFrom-Json turns ISO-8601 strings into [datetime], which then serialises in
+# the local short-date format. Both tools have to compare the same text, so always
+# route timestamps through here.
+function Format-Timestamp {
+    param($Value)
+    if ($null -eq $Value) { return "" }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") }
+    return [string]$Value
+}
+
+function Get-EpochSeconds {
+    param([datetime]$When)
+    return [int64](($When.ToUniversalTime() - [datetime]::new(1970, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)).TotalSeconds)
+}
+
+function Write-InstallRecord {
+    param([string]$TargetPath, [string]$GameTitle, [string]$Created, [uint64]$ArchiveBytes)
+
+    $record = [ordered]@{
+        game_title    = $GameTitle
+        created_utc   = $Created
+        archive_bytes = $ArchiveBytes
+        installed_at  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    try {
+        $record | ConvertTo-Json | Set-Content -Path (Join-Path $TargetPath ".stream-install.json") -Encoding UTF8
+    } catch { }
+}
+
+# tar can add and overwrite but never delete, so a patch's removed list has to be
+# applied by hand or the update leaves the old files in place.
+function Remove-StaleFiles {
+    param($Manifest, [string]$TargetPath)
+
+    $stale = @($Manifest.removed)
+    if ($stale.Count -eq 0) { return 0 }
+
+    $count = 0
+    foreach ($relative in $stale) {
+        if (-not $relative) { continue }
+        if ($relative -match '^\.\.' -or $relative -match '^/' -or $relative -match '^[A-Za-z]:') { continue }
+
+        $path = Join-Path $TargetPath ($relative -replace '/', '\')
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            $count++
+        }
+
+        $parent = Split-Path $path -Parent
+        while ($parent -and $parent.Length -gt $TargetPath.Length -and (Test-Path -LiteralPath $parent)) {
+            if (@(Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                Remove-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+                $parent = Split-Path $parent -Parent
+            } else { break }
+        }
+    }
+    return $count
+}
+
+function Get-ManifestForSource {
+    param([string]$InputSource)
+
+    $resolved = Resolve-ManifestSource -Src $InputSource
+    $httpClient = New-Object System.Net.Http.HttpClient
+    $httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("stream-game-installer/$($script:Version)")
+
+    if ($resolved.ManifestUrl -match '^https?://') {
+        $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $resolved.ManifestUrl)
+        if ($resolved.ApiAssets.Count -gt 0 -and $resolved.Token) {
+            $request.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $resolved.Token)
+        }
+        $response = $httpClient.SendAsync($request).GetAwaiter().GetResult()
+        if (-not $response.IsSuccessStatusCode) {
+            $httpClient.Dispose()
+            throw "Failed to fetch manifest (status $([int]$response.StatusCode))"
+        }
+        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $response.Dispose()
+    } else {
+        if (-not (Test-Path $resolved.ManifestUrl)) {
+            $httpClient.Dispose()
+            throw "Local manifest file not found: $($resolved.ManifestUrl)"
+        }
+        $text = Get-Content -Raw -Path $resolved.ManifestUrl
+    }
+    $httpClient.Dispose()
+
+    return @{ Manifest = ($text | ConvertFrom-Json); Resolved = $resolved }
+}
+
+function Invoke-UpdateCheck {
+    param([string]$InputSource, [string]$InstallDir)
+
+    if (-not $InputSource) {
+        $InputSource = Read-Host "Enter GitHub Release URL, manifest URL, or local JSON path"
+    }
+    if (-not $InstallDir) {
+        $InstallDir = Read-Host "Enter the installed game folder"
+    }
+
+    try { $fetched = Get-ManifestForSource -InputSource $InputSource }
+    catch { Write-Error $_.Exception.Message; exit 3 }
+
+    $manifest = $fetched.Manifest
+    $targetPath = [System.IO.Path]::GetFullPath($InstallDir)
+    $recordPath = Join-Path $targetPath ".stream-install.json"
+
+    if (-not (Test-Path $recordPath)) {
+        Write-Host "  no install record in $targetPath; cannot tell which version is installed"
+        exit 3
+    }
+
+    $record = Get-Content -Raw -Path $recordPath | ConvertFrom-Json
+    $installed = Format-Timestamp $record.created_utc
+    $released = Format-Timestamp $manifest.created_utc
+
+    if ($installed -and $installed -eq $released) {
+        Write-Host "  UP-TO-DATE $released"
+        exit 0
+    }
+
+    Write-Host ("  UPDATE-AVAILABLE installed {0} -> released {1}" -f `
+            $(if ($installed) { $installed } else { "unknown" }), $(if ($released) { $released } else { "unknown" }))
+    if ($manifest.patch) {
+        Write-Host "  this release is a patch pack for base $($manifest.update_base)"
+    }
+    exit 1
+}
+
 # ------------------------- Manifest resolution -------------------------
 
 function Resolve-ManifestSource {
@@ -400,7 +530,8 @@ function Invoke-PackGame {
     param(
         [string]$GameDir,
         [string]$OutputDir,
-        [int]$PartSizeMb = 2000
+        [int]$PartSizeMb = 2000,
+        [string]$UpdateFrom
     )
 
     $style = Get-Style
@@ -434,6 +565,7 @@ function Invoke-PackGame {
         [void]$fileStructure.Add([ordered]@{
                 relative_path = $relative
                 size_bytes    = [uint64]$_.Length
+                mtime         = (Get-EpochSeconds $_.LastWriteTimeUtc)
             })
         $totalBytes += [uint64]$_.Length
     }
@@ -443,9 +575,63 @@ function Invoke-PackGame {
     Write-Header -Style $style -Title "pack_game $($script:Version)" `
         -Details ("{0}  {1}  {2}  {3} files" -f $gameTitle, (Format-Bytes $totalBytes), (Get-Dot $style), $fileStructure.Count)
 
+    $patchMode = [bool]$UpdateFrom
+    $removed = @()
+    $changed = @()
+    $updateBase = "unknown"
+
+    if ($patchMode) {
+        if (-not (Test-Path $UpdateFrom)) {
+            Write-Error "Update base manifest not found: $UpdateFrom"
+            exit 1
+        }
+        $previous = Get-Content -Raw -Path $UpdateFrom | ConvertFrom-Json
+        $updateBase = Format-Timestamp $previous.created_utc
+
+        $previousSizes = @{}
+        foreach ($entry in @($previous.structure)) {
+            if ($entry.relative_path) {
+                $previousSizes[$entry.relative_path] = @{
+                    size  = [uint64]$entry.size_bytes
+                    mtime = $entry.mtime
+                }
+            }
+        }
+        $previousLinks = @{}
+        foreach ($link in @($previous.symlinks)) {
+            if ($link.relative_path) { $previousLinks[$link.relative_path] = [string]$link.target }
+        }
+
+        $current = @{}
+        foreach ($entry in $fileStructure) {
+            $current[$entry.relative_path] = $true
+            $old = $previousSizes[$entry.relative_path]
+            if ($null -eq $old) { $changed += $entry.relative_path; continue }
+            if ([uint64]$old.size -ne [uint64]$entry.size_bytes) { $changed += $entry.relative_path; continue }
+            if ($null -ne $old.mtime -and [int64]$old.mtime -ne [int64]$entry.mtime) { $changed += $entry.relative_path }
+        }
+        foreach ($link in $symlinks) {
+            $current[$link.relative_path] = $true
+            if (-not $previousLinks.ContainsKey($link.relative_path) -or
+                $previousLinks[$link.relative_path] -ne [string]$link.target) {
+                $changed += $link.relative_path
+            }
+        }
+        foreach ($key in $previousSizes.Keys) { if (-not $current.ContainsKey($key)) { $removed += $key } }
+        foreach ($key in $previousLinks.Keys) { if (-not $current.ContainsKey($key)) { $removed += $key } }
+
+        Write-Host ("`n  update pack: {0} changed or new, {1} removed" -f $changed.Count, $removed.Count)
+    }
+
     $tarPsi = New-Object System.Diagnostics.ProcessStartInfo
     $tarPsi.FileName = $TarPath
-    $tarPsi.Arguments = "-cf - -C `"$gamePath`" ."
+    if ($patchMode) {
+        $listPath = Join-Path $outPath ".pack_filelist"
+        Set-Content -Path $listPath -Value $changed -Encoding UTF8
+        $tarPsi.Arguments = "-cf - -C `"$gamePath`" -T `"$listPath`""
+    } else {
+        $tarPsi.Arguments = "-cf - -C `"$gamePath`" ."
+    }
     $tarPsi.RedirectStandardOutput = $true
     $tarPsi.RedirectStandardError = $true
     $tarPsi.UseShellExecute = $false
@@ -523,7 +709,10 @@ function Invoke-PackGame {
     }
 
     $manifest = [ordered]@{
-        format                   = 3
+        format                   = 4
+        patch                    = $patchMode
+        update_base              = $updateBase
+        removed                  = @($removed)
         game_title               = $gameTitle
         created_utc              = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         archive_bytes            = $archiveBytes
@@ -531,6 +720,10 @@ function Invoke-PackGame {
         archive_parts            = $archiveParts
         symlinks                 = @($symlinks)
         structure                = @($fileStructure)
+    }
+
+    if ($patchMode) {
+        try { Remove-Item -Path (Join-Path $outPath ".pack_filelist") -Force -ErrorAction SilentlyContinue } catch { }
     }
 
     $manifestPath = Join-Path $outPath "game_installer.json"
@@ -633,6 +826,12 @@ function Invoke-StreamInstall {
     }
     $tarStdin = $tarProcess.StandardInput.BaseStream
     $tarStderrTask = $tarProcess.StandardError.ReadToEndAsync()
+
+    if ($parts.Count -eq 0) {
+        Write-Host "  deletion-only update: nothing to download"
+        $endOfArchive = New-Object byte[] 1024
+        $tarStdin.Write($endOfArchive, 0, $endOfArchive.Length)
+    }
 
     $scanner = [TarScanner]::new()
     $bytesProcessed = [uint64]0
@@ -799,6 +998,11 @@ function Invoke-StreamInstall {
     $restored = Restore-Symlinks -Manifest $manifest -TargetPath $targetPath
     if ($restored -gt 0) { Write-Host ("  restored {0} symlink(s)" -f $restored) }
 
+    $removedCount = Remove-StaleFiles -Manifest $manifest -TargetPath $targetPath
+    if ($removedCount -gt 0) { Write-Host ("  removed {0} file(s) the update dropped" -f $removedCount) }
+
+    Write-InstallRecord -TargetPath $targetPath -GameTitle $gameTitle `
+        -Created (Format-Timestamp $manifest.created_utc) -ArchiveBytes ([uint64]$manifest.archive_bytes)
     Clear-ResumePoint -TargetPath $targetPath
 
     $elapsed = $startTime.Elapsed.TotalSeconds
@@ -984,9 +1188,10 @@ function Invoke-SpeedTest {
 # ------------------------- Dispatch -------------------------
 
 switch ($Mode) {
-    "pack" { Invoke-PackGame -GameDir $GameDir -OutputDir $OutputDir -PartSizeMb $PartSizeMb }
+    "pack" { Invoke-PackGame -GameDir $GameDir -OutputDir $OutputDir -PartSizeMb $PartSizeMb -UpdateFrom $UpdateFrom }
     "install" { Invoke-StreamInstall -InputSource $InputSource -InstallDir $InstallDir }
     "speedtest" { Invoke-SpeedTest -InputSource $InputSource }
+    "check" { Invoke-UpdateCheck -InputSource $InputSource -InstallDir $InstallDir }
     default {
         $style = Get-Style
         Write-Header -Style $style -Title "Stream Game Installer $($script:Version)" `
@@ -994,11 +1199,12 @@ switch ($Mode) {
         Write-Host "  1  Pack a game folder into split parts"
         Write-Host ("  2  Install by streaming {0} resumable" -f (Get-Dot $style))
         Write-Host "  3  Test download speed and get an ETA"
+        Write-Host "  4  Check whether an installed game has an update"
         Write-Host ""
-        $choice = Read-Host "  Choose [1-3]"
+        $choice = Read-Host "  Choose [1-4]"
 
         switch ($choice) {
-            "1" { Invoke-PackGame -GameDir $GameDir -OutputDir $OutputDir -PartSizeMb $PartSizeMb }
+            "1" { Invoke-PackGame -GameDir $GameDir -OutputDir $OutputDir -PartSizeMb $PartSizeMb -UpdateFrom $UpdateFrom }
             "2" {
                 if (-not $env:GH_TOKEN -and -not $env:GITHUB_TOKEN) {
                     Write-Host ("  {0} private repositories need GH_TOKEN set" -f (Get-Dot $style))
@@ -1007,6 +1213,7 @@ switch ($Mode) {
                 Invoke-StreamInstall -InputSource $InputSource -InstallDir $InstallDir
             }
             "3" { Invoke-SpeedTest -InputSource $InputSource }
+            "4" { Invoke-UpdateCheck -InputSource $InputSource -InstallDir $InstallDir }
             default { Write-Host "  unknown choice"; exit 1 }
         }
     }

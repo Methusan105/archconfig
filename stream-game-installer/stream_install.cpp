@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -35,7 +36,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.4.0";
+constexpr const char* kVersion = "5.5.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -295,7 +296,9 @@ std::vector<std::string> manifest_parts(const json& manifest) {
         else if (entry.is_object()) name = entry.value("name", std::string());
         if (!name.empty()) parts.push_back(std::move(name));
     }
-    if (parts.empty()) fail("manifest lists no archive parts");
+    if (parts.empty() && !manifest.value("patch", false)) {
+        fail("manifest lists no archive parts");
+    }
     return parts;
 }
 
@@ -477,6 +480,63 @@ void clear_resume(const fs::path& target) {
 // tar defers symlink creation and leaves a zero-byte mode-0000 placeholder when it
 // is killed, and a resumed run starts past that member, so the placeholder would
 // survive. The manifest records links for exactly this: put them back by hand.
+std::string utc_now() {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc {};
+    gmtime_r(&now, &utc);
+    char buffer[32];
+    std::strftime(buffer, sizeof buffer, "%Y-%m-%dT%H:%M:%SZ", &utc);
+    return buffer;
+}
+
+// A patch pack carries the files a previous version no longer has. Extraction can
+// only add and overwrite, so deletions have to be applied explicitly or an update
+// silently leaves the old files behind.
+bool apply_removals(const json& manifest, const fs::path& target, size_t& removed,
+                    std::string& error) {
+    const auto listed = manifest.find("removed");
+    if (listed == manifest.end() || !listed->is_array()) return true;
+
+    for (const auto& entry : *listed) {
+        if (!entry.is_string()) continue;
+        const std::string relative = entry.get<std::string>();
+        if (relative.empty() || relative.front() == '/' ||
+            relative.find("..") != std::string::npos) {
+            continue;
+        }
+
+        const fs::path path = target / relative;
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        if (ec) {
+            error = "cannot remove " + relative + ": " + ec.message();
+            return false;
+        }
+        ++removed;
+
+        for (fs::path parent = path.parent_path(); parent != target && !parent.empty();
+             parent = parent.parent_path()) {
+            std::error_code prune;
+            if (!fs::is_empty(parent, prune) || prune) break;
+            fs::remove(parent, prune);
+            if (prune) break;
+        }
+    }
+    return true;
+}
+
+void write_install_record(const fs::path& target, const std::string& title,
+                          const std::string& created, uint64_t archive_bytes) {
+    const json record = {
+        {"game_title", title},
+        {"created_utc", created},
+        {"archive_bytes", archive_bytes},
+        {"installed_at", utc_now()},
+    };
+    std::ofstream out(target / ".stream-install.json");
+    if (out) out << record.dump(2) << std::endl;
+}
+
 bool restore_symlinks(const json& manifest, const fs::path& target, std::string& error) {
     const auto listed = manifest.find("symlinks");
     if (listed == manifest.end() || !listed->is_array()) return true;
@@ -521,7 +581,15 @@ int main(int argc, char* argv[]) {
     const ui::Style style = ui::detect();
 
     std::vector<std::string> args;
-    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    bool check_only = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--check") {
+            check_only = true;
+            continue;
+        }
+        args.emplace_back(arg);
+    }
 
     for (const std::string& arg : args) {
         if (arg == "--version") {
@@ -529,7 +597,9 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: stream_install [SOURCE] [INSTALL_DIR]\n"
+            std::cout << "Usage: stream_install [--check] [SOURCE] [INSTALL_DIR]\n"
+                      << "--check  report whether the release is newer than what is installed, then\n"
+                      << "         exit without downloading; prints UP-TO-DATE or UPDATE-AVAILABLE.\n"
                       << "SOURCE is a GitHub release URL, a manifest URL, or a local game_installer.json.\n"
                       << "An interrupted run leaves .stream-install.state in the target; rerunning the\n"
                       << "same command resumes at the last member boundary instead of starting over.\n\n"
@@ -653,6 +723,36 @@ int main(int argc, char* argv[]) {
     const fs::path target_path = fs::absolute(expand_tilde(install_dir)).lexically_normal();
     fs::create_directories(target_path);
 
+    // Update check: compare the release's manifest against what this directory
+    // recorded when it was installed, and stop before touching anything.
+    if (check_only) {
+        const std::string remote = manifest.value("created_utc", std::string());
+        std::ifstream record_in(target_path / ".stream-install.json");
+        json record = json::object();
+        if (record_in) {
+            try { record_in >> record; } catch (const json::exception&) { record = json::object(); }
+        }
+        const std::string installed = record.value("created_utc", std::string());
+
+        if (!record_in && installed.empty()) {
+            std::cout << "  no install record in " << target_path.string()
+                      << "; cannot tell which version is installed" << std::endl;
+            return 3;
+        }
+        if (installed == remote && !remote.empty()) {
+            std::cout << "  UP-TO-DATE " << remote << std::endl;
+            return 0;
+        }
+
+        std::cout << "  UPDATE-AVAILABLE installed " << (installed.empty() ? "unknown" : installed)
+                  << " -> released " << (remote.empty() ? "unknown" : remote) << std::endl;
+        if (manifest.value("patch", false)) {
+            std::cout << "  this release is a patch pack for base "
+                      << manifest.value("update_base", std::string("unknown")) << std::endl;
+        }
+        return 1;
+    }
+
     ResumePoint resume = load_resume(target_path, game_title);
     if (resume.valid) {
         std::cout << "Resuming: part " << resume.part << " from byte " << resume.offset
@@ -710,6 +810,16 @@ int main(int argc, char* argv[]) {
 
     close(pipefd[0]);
     const int pipe_write_fd = pipefd[1];
+
+    // A patch that only deletes files has no archive to stream; hand tar the
+    // end-of-archive marker so it exits cleanly instead of failing on EOF.
+    if (sources.empty()) {
+        const std::vector<char> end_of_archive(1024, '\0');
+        if (write(pipe_write_fd, end_of_archive.data(), end_of_archive.size()) !=
+            static_cast<ssize_t>(end_of_archive.size())) {
+            fail("cannot hand tar an empty archive");
+        }
+    }
 
     auto ring = std::make_unique<RingBuffer>();
     std::atomic<uint64_t> delivered {0};
@@ -915,6 +1025,15 @@ int main(int argc, char* argv[]) {
 
     if (!restore_symlinks(manifest, target_path, error)) fail(error);
 
+    size_t removed_count = 0;
+    if (!apply_removals(manifest, target_path, removed_count, error)) fail(error);
+    if (removed_count > 0) {
+        std::cout << "  removed " << removed_count << " file"
+                  << (removed_count == 1 ? "" : "s") << " the update dropped" << std::endl;
+    }
+
+    write_install_record(target_path, game_title, manifest.value("created_utc", std::string()),
+                         manifest.value("archive_bytes", uint64_t {0}));
     clear_resume(target_path);
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
