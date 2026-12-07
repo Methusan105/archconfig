@@ -26,7 +26,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.13.0";
+constexpr const char* kVersion = "5.14.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -51,6 +51,27 @@ std::string shell_quote(const std::string& value) {
     }
     quoted += "'";
     return quoted;
+}
+
+
+// exec directly rather than through a shell: the arguments are paths, and quoting
+// them into a "bash -c" line breaks as soon as one contains a quote.
+int run_self(const std::vector<std::string>& arguments) {
+    std::vector<char*> argv;
+    argv.push_back(const_cast<char*>("/proc/self/exe"));
+    for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.push_back(nullptr);
+
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execv("/proc/self/exe", argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (!WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
 }
 
 int run_command(const std::string& command) {
@@ -293,6 +314,8 @@ int main(int argc, char* argv[]) {
     std::string next_source;
     std::vector<std::string> link_manifests;
     std::string link_only_manifest;
+    std::string batch_parent;
+    int batch_part_size = 2000;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -317,6 +340,11 @@ int main(int argc, char* argv[]) {
         if (arg == "--next") {
             if (i + 1 >= argc) fail("--next needs the source of the following update");
             next_source = argv[++i];
+            continue;
+        }
+        if (arg == "--batch") {
+            if (i + 1 >= argc) fail("--batch needs a folder holding one subfolder per update");
+            batch_parent = argv[++i];
             continue;
         }
         if (arg == "--link-only") {
@@ -362,13 +390,118 @@ int main(int argc, char* argv[]) {
                       << "--link P       write this update into P's \"next\" field, so packing an\n"
                       << "                    update registers it in the manifest it follows.\n"
                       << "--link-only M  skip packing: just register manifest M in the --link\n"
-                      << "                    target, for updates that are already packed.\n";
+                      << "                    target, for updates that are already packed.\n"
+                      << "--batch DIR    pack every subfolder of DIR as one update, in version\n"
+                      << "                    order, chaining them automatically. A removed.txt\n"
+                      << "                    inside a subfolder lists paths to delete.\n";
             return 0;
         }
         positional.push_back(arg);
     }
 
     try {
+        if (!batch_parent.empty()) {
+            const fs::path parent = fs::absolute(expand_tilde(batch_parent)).lexically_normal();
+            if (!fs::is_directory(parent)) fail(parent.string() + " is not a directory");
+
+            std::vector<fs::path> updates;
+            for (const auto& entry : fs::directory_iterator(parent)) {
+                if (!entry.is_directory()) continue;
+                const std::string name = entry.path().filename().string();
+                if (name == "packed" || name.rfind(".", 0) == 0) continue;
+
+                // Only version-named folders count, so the base game tree or the folder
+                // holding the packed base manifest cannot be swept up as an update.
+                std::string digits = name;
+                if (!digits.empty() && (digits[0] == 'v' || digits[0] == 'V')) digits.erase(0, 1);
+                bool version_like = !digits.empty();
+                for (char c : digits) {
+                    if (std::isdigit(static_cast<unsigned char>(c)) == 0 && c != '.') {
+                        version_like = false;
+                        break;
+                    }
+                }
+                if (!version_like) continue;
+                updates.push_back(entry.path());
+            }
+            if (updates.empty()) fail("no update folders inside " + parent.string());
+
+            auto version_key = [](const std::string& text) {
+                std::vector<std::string> pieces;
+                std::string current;
+                bool digits = false;
+                for (char c : text) {
+                    const bool is_digit = std::isdigit(static_cast<unsigned char>(c)) != 0;
+                    if (!current.empty() && is_digit != digits) {
+                        pieces.push_back(current);
+                        current.clear();
+                    }
+                    current += c;
+                    digits = is_digit;
+                }
+                if (!current.empty()) pieces.push_back(current);
+                return pieces;
+            };
+            std::sort(updates.begin(), updates.end(), [&](const fs::path& a, const fs::path& b) {
+                const auto left = version_key(a.filename().string());
+                const auto right = version_key(b.filename().string());
+                for (size_t i = 0; i < std::min(left.size(), right.size()); ++i) {
+                    if (left[i] == right[i]) continue;
+                    const bool both_digits =
+                        std::isdigit(static_cast<unsigned char>(left[i][0])) != 0 &&
+                        std::isdigit(static_cast<unsigned char>(right[i][0])) != 0;
+                    if (both_digits) return std::stoull(left[i]) < std::stoull(right[i]);
+                    return left[i] < right[i];
+                }
+                return left.size() < right.size();
+            });
+
+            std::string previous = link_manifests.empty() ? std::string() : link_manifests.front();
+            std::cout << "\nPacking " << updates.size() << " update(s) in order:\n";
+            for (const fs::path& folder : updates) {
+                std::cout << "  " << folder.filename().string() << "\n";
+            }
+            std::cout << std::endl;
+
+            for (const fs::path& folder : updates) {
+                const std::string version = folder.filename().string();
+                const fs::path output = parent / "packed" / version;
+                fs::create_directories(output);
+
+                std::string safe;
+                for (char c : version) {
+                    if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '-' ||
+                        c == '_') {
+                        safe += c;
+                    }
+                }
+                const fs::path manifest_name = output / ("update" + safe + ".json");
+
+                std::vector<std::string> arguments = {"--payload", "--target-version", version};
+                const fs::path removals = folder / "removed.txt";
+                if (fs::exists(removals)) {
+                    arguments.push_back("--removed");
+                    arguments.push_back(removals.string());
+                }
+                if (!previous.empty()) {
+                    arguments.push_back("--link");
+                    arguments.push_back(previous);
+                }
+                arguments.push_back(folder.string());
+                arguments.push_back(output.string());
+                arguments.push_back(std::to_string(batch_part_size));
+
+                if (run_self(arguments) != 0) fail("packing " + version + " failed");
+                previous = manifest_name.string();
+            }
+
+            std::cout << "\nPacked " << updates.size() << " update(s) into "
+                      << (parent / "packed").string() << "\n";
+            std::cout << "The chain runs base -> " << updates.front().filename().string() << " -> ... -> "
+                      << updates.back().filename().string() << "\n";
+            return 0;
+        }
+
         if (!link_only_manifest.empty()) {
             const fs::path update = fs::absolute(expand_tilde(link_only_manifest));
             json update_manifest;
@@ -648,7 +781,10 @@ int main(int argc, char* argv[]) {
         manifest_out << manifest.dump(2) << std::endl;
         manifest_out.close();
 
-        if (payload_mode && !fs::exists(out_path / "game_installer.json")) {
+        // Only give a standalone update release a base manifest name; when it is being
+        // linked into a chain, that name belongs to the base and must not be shadowed.
+        if (payload_mode && link_manifests.empty() &&
+            !fs::exists(out_path / "game_installer.json")) {
             std::ofstream alias(out_path / "game_installer.json");
             if (alias) alias << manifest.dump(2) << std::endl;
         }

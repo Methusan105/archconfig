@@ -69,7 +69,8 @@ main() {
     printf '  %s2%s  Pack an update %s one patch per base version\n' "$cyan" "$reset" "$dot"
     printf '  %s3%s  Install or update by streaming\n' "$cyan" "$reset"
     printf '  %s4%s  Check whether a game has an update\n' "$cyan" "$reset"
-    printf '\n  %sChoose%s [1-4] ' "$dim" "$reset"
+    printf '  %s5%s  Pack every update in a folder, in order\n' "$cyan" "$reset"
+    printf '\n  %sChoose%s [1-5] ' "$dim" "$reset"
     read -r choice
     echo
   fi
@@ -113,6 +114,15 @@ main() {
           "$dim" "$dot" "$reset" "$cyan" "$reset"
       fi
       run_tool stream_install
+      ;;
+    5)
+      printf '  %sFolder holding one subfolder per update%s (named like v461.691): ' "$dim" "$reset"
+      read -r parent
+      printf '  %sBase game manifest%s (URL or path to chain onto, blank to skip): ' "$dim" "$reset"
+      read -r base
+      local args=(--batch "$parent")
+      [[ -n "$base" ]] && args+=(--link "$base")
+      run_tool pack_game "${args[@]}"
       ;;
     4)
       printf '  %sRelease URL or installed folder first?%s [release/installed] ' "$dim" "$reset"

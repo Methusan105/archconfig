@@ -232,6 +232,20 @@ applies it over whatever is already in the target folder, so the game is never
 reinstalled; running the same update twice is a no-op ("already at v498.592"),
 and `--check` compares the named versions rather than timestamps.
 
+Packing a whole chain by hand is one prompt per update. `--batch` takes a folder
+holding one subfolder per version instead — named `v461.691`, `v479.874`, and so
+on — packs them in version order and chains them:
+
+```bash
+pack_game --batch ~/Nedlastinger --link <base manifest URL or path>
+```
+
+It writes each pack to `<folder>/packed/<version>/`, uses a `removed.txt` inside
+a version folder as that update's deletion list, and prints the resulting chain.
+Launcher option 5 does the same with two prompts. On the packer's side the alias
+`game_installer.json` is only written for a standalone update release, never when
+the update is being linked into a chain, so it cannot shadow a base manifest.
+
 Updates are named after the version they bring, so a release folder reads
 `updatev461.691.001`, `updatev461.691.002`, … plus `updatev461.691.json` (with a
 `game_installer.json` copy so a tag URL still resolves).
