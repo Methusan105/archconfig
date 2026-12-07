@@ -3,6 +3,7 @@
 #include <map>
 #include <set>
 #include <chrono>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +26,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.5.0";
+constexpr const char* kVersion = "5.6.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -122,6 +123,32 @@ std::string relative_to(const fs::path& path, const fs::path& base) {
     return path.lexically_relative(base).generic_string();
 }
 
+// fs::file_time_type's epoch is not the Unix epoch, so casting its duration
+// directly produced values like 18446744069068553803 -- identical for every file,
+// which silently disabled mtime comparison in deltas.
+uint64_t mtime_seconds(fs::file_time_type when) {
+    const auto system = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        when - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+    return static_cast<uint64_t>(std::chrono::system_clock::to_time_t(system));
+}
+
+// Identity for a tree that survives two bases being packed in the same second.
+std::string structure_id(const json& structure) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const auto& item : structure) {
+        const std::string text = item.value("relative_path", std::string()) + ":" +
+                                 std::to_string(item.value("size_bytes", uint64_t {0})) + ":" +
+                                 std::to_string(item.value("mtime", uint64_t {0}));
+        for (unsigned char c : text) {
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+    }
+    char buffer[17];
+    std::snprintf(buffer, sizeof buffer, "%016llx", static_cast<unsigned long long>(hash));
+    return buffer;
+}
+
 json build_structure(const fs::path& game_path, uint64_t& total_bytes, json& symlinks) {
     std::vector<json> entries;
     for (const auto& entry : fs::recursive_directory_iterator(
@@ -143,8 +170,7 @@ json build_structure(const fs::path& game_path, uint64_t& total_bytes, json& sym
         const uint64_t size = entry.file_size(ec);
         if (ec) continue;
         const auto modified = fs::last_write_time(entry.path(), ec);
-        const uint64_t mtime = ec ? 0 : static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::seconds>(modified.time_since_epoch()).count());
+        const uint64_t mtime = ec ? 0 : mtime_seconds(modified);
         entries.push_back({
             {"relative_path", relative_to(entry.path(), game_path)},
             {"size_bytes", size},
@@ -165,8 +191,18 @@ json build_structure(const fs::path& game_path, uint64_t& total_bytes, json& sym
 void remove_stale_parts(const fs::path& out_path) {
     for (const auto& entry : fs::directory_iterator(out_path)) {
         const std::string name = entry.path().filename().string();
-        if (name.rfind(kPartPrefix, 0) == 0) fs::remove(entry.path());
+        const bool ours = name.rfind(kPartPrefix, 0) == 0 || name.rfind("p", 0) == 0;
+        if (ours && name.find(".tar.") != std::string::npos) fs::remove(entry.path());
     }
+}
+
+
+std::string compact_key(const std::string& stamp) {
+    std::string key;
+    for (char c : stamp) {
+        if (std::isalnum(static_cast<unsigned char>(c))) key += c;
+    }
+    return key.empty() ? std::string("unknown") : key;
 }
 
 struct PreviousEntry {
@@ -212,11 +248,11 @@ std::map<std::string, PreviousEntry> load_previous(
     return entries;
 }
 
-json collect_parts(const fs::path& out_path, uint64_t& archive_bytes) {
+json collect_parts(const fs::path& out_path, const std::string& prefix, uint64_t& archive_bytes) {
     std::vector<std::pair<std::string, uint64_t>> parts;
     for (const auto& entry : fs::directory_iterator(out_path)) {
         const std::string name = entry.path().filename().string();
-        if (name.rfind(kPartPrefix, 0) != 0) continue;
+        if (name.rfind(prefix, 0) != 0) continue;
         std::error_code ec;
         const uint64_t size = entry.file_size(ec);
         if (ec) continue;
@@ -235,18 +271,18 @@ json collect_parts(const fs::path& out_path, uint64_t& archive_bytes) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    std::string update_from;
+    std::vector<std::string> update_bases;
     std::vector<std::string> positional;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--update-from") {
-            if (i + 1 >= argc) fail("--update-from needs the previous game_installer.json");
-            update_from = argv[++i];
+            if (i + 1 >= argc) fail("--update-from needs a previous game_installer.json");
+            update_bases.emplace_back(argv[++i]);
             continue;
         }
         if (arg.rfind("--update-from=", 0) == 0) {
-            update_from = arg.substr(std::strlen("--update-from="));
+            update_bases.push_back(arg.substr(std::strlen("--update-from=")));
             continue;
         }
         if (arg == "--version") {
@@ -257,8 +293,10 @@ int main(int argc, char* argv[]) {
             std::cout << "Usage: pack_game [--update-from PREV.json] [GAME_DIR] [OUTPUT_DIR] [PART_SIZE_MB]\n"
                       << "Packs GAME_DIR into split tar parts plus game_installer.json.\n\n"
                       << "--update-from  diff against a previous manifest and pack only files that\n"
-                      << "               changed or appeared, plus a list of files to delete. The\n"
-                      << "               result installs over an existing copy of the game.\n";
+                      << "               changed or appeared, plus a list of files to delete. Repeat\n"
+                      << "               it once per base version and the run emits one patch each;\n"
+                      << "               the main manifest indexes them so the installer can pick\n"
+                      << "               the patch matching what a machine already has.\n";
             return 0;
         }
         positional.push_back(arg);
@@ -302,17 +340,28 @@ int main(int argc, char* argv[]) {
 
         remove_stale_parts(out_path);
 
-        const bool patch_mode = !update_from.empty();
-        std::vector<std::string> changed;
-        json removed = json::array();
-        std::string update_base = "unknown";
+        struct PatchPlan {
+            std::string key;
+            std::string base;
+            std::string base_id;
+            std::vector<std::string> changed;
+            json removed = json::array();
+        };
+        std::vector<PatchPlan> patches;
 
-        if (patch_mode) {
+        // One patch per base version: a machine on any of them takes a single
+        // download to reach this tree, instead of walking a vendor's patch chain.
+        for (const std::string& base_path : update_bases) {
             json previous;
             std::map<std::string, std::string> previous_links;
-            const auto before = load_previous(fs::absolute(expand_tilde(update_from)), previous,
+            const auto before = load_previous(fs::absolute(expand_tilde(base_path)), previous,
                                               previous_links);
-            update_base = previous.value("created_utc", std::string("unknown"));
+
+            PatchPlan plan;
+            plan.base = previous.value("created_utc", std::string("unknown"));
+            plan.base_id = previous.contains("structure") ? structure_id(previous["structure"])
+                                                         : std::string("unknown");
+            plan.key = "p" + compact_key(plan.base) + "-" + plan.base_id.substr(0, 8);
 
             std::set<std::string> current;
             for (const auto& item : structure) {
@@ -320,16 +369,16 @@ int main(int argc, char* argv[]) {
                 current.insert(relative);
                 const auto found = before.find(relative);
                 if (found == before.end()) {
-                    changed.push_back(relative);
+                    plan.changed.push_back(relative);
                     continue;
                 }
                 if (found->second.size != item["size_bytes"].get<uint64_t>()) {
-                    changed.push_back(relative);
+                    plan.changed.push_back(relative);
                     continue;
                 }
                 if (found->second.has_mtime &&
                     found->second.mtime != item["mtime"].get<uint64_t>()) {
-                    changed.push_back(relative);
+                    plan.changed.push_back(relative);
                 }
             }
             for (const auto& link : symlinks) {
@@ -338,63 +387,100 @@ int main(int argc, char* argv[]) {
                 const auto found = previous_links.find(relative);
                 if (found == previous_links.end() ||
                     found->second != link["target"].get<std::string>()) {
-                    changed.push_back(relative);
+                    plan.changed.push_back(relative);
                 }
             }
             for (const auto& [relative, entry] : before) {
                 (void)entry;
-                if (current.find(relative) == current.end()) removed.push_back(relative);
+                if (current.find(relative) == current.end()) plan.removed.push_back(relative);
             }
 
-            std::cout << "\nUpdate pack: " << changed.size() << " changed or new, "
-                      << removed.size() << " removed\n";
+            std::cout << "  base " << plan.base << ": " << plan.changed.size()
+                      << " changed or new, " << plan.removed.size() << " removed\n";
+            patches.push_back(std::move(plan));
         }
 
+        const std::string created = utc_timestamp();
         const fs::path prefix = out_path / kPartPrefix;
-        const fs::path file_list = out_path / ".pack_filelist";
-
-        std::string command;
-        if (patch_mode) {
-            std::ofstream list(file_list, std::ios::binary | std::ios::trunc);
-            if (!list) fail("cannot write the file list");
-            for (const std::string& relative : changed) {
-                list.write(relative.data(), static_cast<std::streamsize>(relative.size()));
-                list.put('\0');
-            }
-            list.close();
-
-            command = "tar -cf - -b 512 --numeric-owner -C " +
-                      shell_quote(game_path.string()) + " --null -T " +
-                      shell_quote(file_list.string()) + " | split -d -a 4 -b " + part_size +
-                      " - " + shell_quote(prefix.string());
-        } else {
-            command = "tar -cf - -b 512 --numeric-owner -C " + shell_quote(game_path.string()) +
-                      " . | split -d -a 4 -b " + part_size + " - " + shell_quote(prefix.string());
-        }
+        std::string command = "tar -cf - -b 512 --numeric-owner -C " +
+                              shell_quote(game_path.string()) + " . | split -d -a 4 -b " +
+                              part_size + " - " + shell_quote(prefix.string());
 
         Spinner spinner(style, "archiving in " + part_size + " parts");
         spinner.start();
         const int archiving = run_command(command);
         spinner.stop();
-        if (patch_mode) fs::remove(file_list);
         if (archiving != 0) fail("tar/split failed, no usable archive was produced");
 
         uint64_t archive_bytes = 0;
-        const json archive_parts = collect_parts(out_path, archive_bytes);
+        const json archive_parts = collect_parts(out_path, kPartPrefix, archive_bytes);
         if (archive_parts.empty()) fail("no archive parts were produced");
+
+        json updates_index = json::array();
+        for (const PatchPlan& plan : patches) {
+            const std::string part_prefix = plan.key + ".tar.";
+            uint64_t patch_bytes = 0;
+            json patch_parts = json::array();
+
+            if (!plan.changed.empty()) {
+                const fs::path file_list = out_path / (plan.key + ".filelist");
+                std::ofstream list(file_list, std::ios::binary | std::ios::trunc);
+                if (!list) fail("cannot write the file list for " + plan.key);
+                for (const std::string& relative : plan.changed) {
+                    list.write(relative.data(), static_cast<std::streamsize>(relative.size()));
+                    list.put('\0');
+                }
+                list.close();
+
+                const std::string patch_command =
+                    "tar -cf - -b 512 --numeric-owner -C " + shell_quote(game_path.string()) +
+                    " --null -T " + shell_quote(file_list.string()) + " | split -d -a 4 -b " +
+                    part_size + " - " + shell_quote((out_path / part_prefix).string());
+                if (run_command(patch_command) != 0) {
+                    fail("packing the patch for base " + plan.base + " failed");
+                }
+                fs::remove(file_list);
+                patch_parts = collect_parts(out_path, part_prefix, patch_bytes);
+            }
+
+            const json patch_manifest = {
+                {"format", 4},
+                {"patch", true},
+                {"update_base", plan.base},
+                {"game_title", game_title},
+                {"created_utc", created},
+                {"archive_bytes", patch_bytes},
+                {"total_uncompressed_bytes", total_bytes},
+                {"archive_parts", patch_parts},
+                {"removed", plan.removed},
+                {"symlinks", symlinks},
+                {"structure", structure},
+            };
+
+            const fs::path patch_path = out_path / (plan.key + ".json");
+            std::ofstream patch_out(patch_path);
+            if (!patch_out) fail("cannot write " + patch_path.string());
+            patch_out << patch_manifest.dump(2) << std::endl;
+
+            updates_index.push_back({{"base", plan.base},
+                                     {"base_id", plan.base_id},
+                                     {"manifest", plan.key + ".json"}});
+            std::cout << "    " << plan.key << ".json: " << patch_parts.size() << " part(s), "
+                      << patch_bytes << " bytes\n";
+        }
 
         const json manifest = {
             {"format", 4},
-            {"patch", patch_mode},
-            {"update_base", update_base},
-            {"removed", removed},
+            {"patch", false},
+            {"updates", updates_index},
+            {"removed", json::array()},
             {"game_title", game_title},
-            {"created_utc", utc_timestamp()},
-            {"total_uncompressed_bytes", total_bytes},
+            {"created_utc", created},
             {"archive_bytes", archive_bytes},
+            {"total_uncompressed_bytes", total_bytes},
             {"archive_parts", archive_parts},
-            {"structure", structure},
             {"symlinks", symlinks},
+            {"structure", structure},
         };
 
         const fs::path manifest_path = out_path / "game_installer.json";

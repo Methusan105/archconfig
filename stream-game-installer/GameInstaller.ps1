@@ -69,7 +69,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.5.0"
+$script:Version = "5.6.0"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -955,7 +955,9 @@ function Invoke-StreamInstall {
                 break
             } catch {
                 if ($pipeWriteFailed) {
-                    Write-Error "tar stopped reading the stream, so the download cannot continue."
+                    $why = ""
+                    try { $why = $tarStderrTask.GetAwaiter().GetResult() } catch { }
+                    Write-Error ("tar stopped reading the stream, so the download cannot continue.`n{0}" -f $why)
                     break
                 }
                 if ($attempt -eq $script:MaxPartRetries) {

@@ -194,6 +194,20 @@ then:
 - `pack_game --update-from <base manifest>` once per base version you want to
   support, always from that same finished tree.
 
+Repeat `--update-from` and a single run packs one patch per base and indexes
+them in the main manifest, so a machine on any of those builds downloads just
+the patch that matches what it has:
+
+```bash
+pack_game --update-from v461.json --update-from v479.json --update-from v483.json \
+          ~/Games/FH6 ~/Games/fh6-release 2000
+```
+
+That writes `game_data.tar.*` plus one `p<created>-<id>.json` and its parts per
+base, and an `updates` array listing each base. The installer reads the record
+it wrote for the installed game, matches on the tree identity (`base_id`, with
+the timestamp as fallback), and applies that patch instead of the full pack.
+
 Each delta is computed from the *new* tree against the base manifest's recorded
 size and mtime, so a base only needs its `game_installer.json` kept — not the
 base files, and not the vendor's intermediate patch binaries. The trade-off is

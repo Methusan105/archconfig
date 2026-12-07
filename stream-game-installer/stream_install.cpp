@@ -36,7 +36,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.5.0";
+constexpr const char* kVersion = "5.6.0";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 256;
@@ -480,6 +480,24 @@ void clear_resume(const fs::path& target) {
 // tar defers symlink creation and leaves a zero-byte mode-0000 placeholder when it
 // is killed, and a resumed run starts past that member, so the placeholder would
 // survive. The manifest records links for exactly this: put them back by hand.
+// Same identity the packer computes: two base versions packed in the same second
+// share a created_utc, so selection has to compare this instead.
+std::string structure_id(const json& structure) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const auto& item : structure) {
+        const std::string text = item.value("relative_path", std::string()) + ":" +
+                                 std::to_string(item.value("size_bytes", uint64_t {0})) + ":" +
+                                 std::to_string(item.value("mtime", uint64_t {0}));
+        for (unsigned char c : text) {
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+    }
+    char buffer[17];
+    std::snprintf(buffer, sizeof buffer, "%016llx", static_cast<unsigned long long>(hash));
+    return buffer;
+}
+
 std::string utc_now() {
     const std::time_t now = std::time(nullptr);
     std::tm utc {};
@@ -526,10 +544,13 @@ bool apply_removals(const json& manifest, const fs::path& target, size_t& remove
 }
 
 void write_install_record(const fs::path& target, const std::string& title,
-                          const std::string& created, uint64_t archive_bytes) {
+                          const std::string& created, uint64_t archive_bytes,
+                          const json& manifest) {
     const json record = {
         {"game_title", title},
         {"created_utc", created},
+        {"base_id", manifest.contains("structure") ? structure_id(manifest["structure"])
+                                                   : std::string("")},
         {"archive_bytes", archive_bytes},
         {"installed_at", utc_now()},
     };
@@ -706,8 +727,8 @@ int main(int argc, char* argv[]) {
         fail(std::string("manifest is not valid JSON: ") + error.what());
     }
 
-    const std::string game_title = manifest.value("game_title", "Installed_Game");
-    const uint64_t expected_bytes =
+    std::string game_title = manifest.value("game_title", "Installed_Game");
+    uint64_t expected_bytes =
         manifest.value("archive_bytes", manifest.value("total_uncompressed_bytes", uint64_t {0}));
 
     if (install_dir.empty()) {
@@ -751,6 +772,76 @@ int main(int argc, char* argv[]) {
                       << manifest.value("update_base", std::string("unknown")) << std::endl;
         }
         return 1;
+    }
+
+    // A release can carry one patch per base version. If what is installed matches
+    // one of them, take that patch instead of the full pack.
+    const auto offered = manifest.find("updates");
+    if (!check_only && offered != manifest.end() && offered->is_array() && !offered->empty()) {
+        json record = json::object();
+        std::ifstream record_in(target_path / ".stream-install.json");
+        if (record_in) {
+            try { record_in >> record; } catch (const json::exception&) { record = json::object(); }
+        }
+        const std::string installed = record.value("created_utc", std::string());
+        const std::string installed_id = record.value("base_id", std::string());
+
+        for (const auto& entry : *offered) {
+            const std::string entry_id = entry.value("base_id", std::string());
+            const bool matches = !installed_id.empty() && !entry_id.empty()
+                                     ? entry_id == installed_id
+                                     : entry.value("base", std::string()) == installed;
+            if (installed.empty() || !matches) continue;
+
+            const std::string relative = entry.value("manifest", std::string());
+            std::string location;
+            bool api_asset = false;
+            if (!api_assets.empty()) {
+                const auto asset = api_assets.find(relative);
+                if (asset == api_assets.end()) continue;
+                location = asset->second.api_url;
+                api_asset = true;
+            } else if (!base_url.empty()) {
+                location = base_url + relative;
+            } else if (is_url(manifest_url)) {
+                const size_t slash = manifest_url.find_last_of('/');
+                if (slash == std::string::npos) continue;
+                location = manifest_url.substr(0, slash + 1) + relative;
+            } else {
+                location = (fs::path(manifest_url).parent_path() / relative).string();
+            }
+
+            json patch;
+            bool loaded = false;
+            if (is_url(location)) {
+                std::string text;
+                const long status = fetch_text(curl, github_request(location, api_asset ? token : "",
+                                                                    api_asset),
+                                               text);
+                if (status == 200) {
+                    try { patch = json::parse(text); loaded = true; } catch (const json::exception&) {}
+                }
+            } else {
+                std::ifstream in(location);
+                if (in) {
+                    try { in >> patch; loaded = true; } catch (const json::exception&) {}
+                }
+            }
+
+            if (!loaded) {
+                std::cerr << "  could not fetch the patch for the installed base; using the full pack"
+                          << std::endl;
+                break;
+            }
+
+            std::cout << "  using patch " << relative << " for installed base " << installed
+                      << std::endl;
+            manifest = patch;
+            game_title = manifest.value("game_title", game_title);
+            expected_bytes = manifest.value(
+                "archive_bytes", manifest.value("total_uncompressed_bytes", expected_bytes));
+            break;
+        }
     }
 
     ResumePoint resume = load_resume(target_path, game_title);
@@ -1033,7 +1124,7 @@ int main(int argc, char* argv[]) {
     }
 
     write_install_record(target_path, game_title, manifest.value("created_utc", std::string()),
-                         manifest.value("archive_bytes", uint64_t {0}));
+                         manifest.value("archive_bytes", uint64_t {0}), manifest);
     clear_resume(target_path);
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
