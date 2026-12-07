@@ -26,7 +26,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.8.0";
+constexpr const char* kVersion = "5.9.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -278,6 +278,7 @@ int main(int argc, char* argv[]) {
     std::string requires_text;
     std::string target_version;
     std::string next_source;
+    std::vector<std::string> link_manifests;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -302,6 +303,11 @@ int main(int argc, char* argv[]) {
         if (arg == "--next") {
             if (i + 1 >= argc) fail("--next needs the source of the following update");
             next_source = argv[++i];
+            continue;
+        }
+        if (arg == "--link") {
+            if (i + 1 >= argc) fail("--link needs the manifest this update follows");
+            link_manifests.push_back(argv[++i]);
             continue;
         }
         if (arg == "--target-version") {
@@ -333,7 +339,9 @@ int main(int argc, char* argv[]) {
                       << "--target-version V  the version this pack brings the game to, recorded\n"
                       << "                    on install so later updates know what is there.\n"
                       << "--next S       source of the update to apply after this one; the\n"
-                      << "                    installer follows it, so one command can walk a chain.\n";
+                      << "                    installer follows it, so one command can walk a chain.\n"
+                      << "--link P       write this update into P's \"next\" field, so packing an\n"
+                      << "                    update registers it in the manifest it follows.\n";
             return 0;
         }
         positional.push_back(arg);
@@ -564,6 +572,30 @@ int main(int argc, char* argv[]) {
         if (payload_mode) {
             std::ofstream alias(out_path / "game_installer.json");
             if (alias) alias << manifest.dump(2) << std::endl;
+        }
+
+        for (const std::string& previous_path : link_manifests) {
+            const fs::path previous_file = fs::absolute(expand_tilde(previous_path));
+            json previous;
+            {
+                std::ifstream in(previous_file);
+                if (!in) fail("cannot read " + previous_file.string() + " to link the update into");
+                try {
+                    in >> previous;
+                } catch (const json::exception& error) {
+                    fail("previous manifest is not valid JSON: " + std::string(error.what()));
+                }
+            }
+            if (!previous.value("next", std::string()).empty()) {
+                std::cerr << "  note: " << previous_file.string() << " already pointed at "
+                          << previous.value("next", std::string()) << "; replacing it" << std::endl;
+            }
+            previous["next"] = manifest_path.filename().string();
+            std::ofstream out(previous_file);
+            if (!out) fail("cannot write " + previous_file.string());
+            out << previous.dump(2) << std::endl;
+            std::cout << "  linked " << previous_file.filename().string() << " -> "
+                      << manifest_path.filename().string() << "\n";
         }
 
         ui::summary(style,

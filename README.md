@@ -238,6 +238,10 @@ Updates are named after the version they bring, so a release folder reads
 
 ### Following a chain
 
+`--link <previous manifest.json>` registers the update in the manifest it
+follows, so packing is all you do: pack the base, then each update with
+`--link` pointing at the previous manifest, and the chain builds itself.
+
 `--next <source>` writes the following update's location into the manifest. After
 a successful install the installer hands over to it and keeps going until a
 manifest has no `next`, so one command walks the whole chain:
