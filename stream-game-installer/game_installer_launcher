@@ -87,9 +87,12 @@ main() {
         read -r version
         printf '  %sFile listing paths to delete%s (blank for none): ' "$dim" "$reset"
         read -r removals
+        printf '  %sBase game manifest%s (URL or path to chain this update onto, blank to skip): ' "$dim" "$reset"
+        read -r base
         args+=(--payload)
         [[ -n "$version" ]] && args+=(--target-version "$version")
         [[ -n "$removals" ]] && args+=(--removed "$removals")
+        [[ -n "$base" ]] && args+=(--link "$base")
       else
         printf '  %sPrevious manifests%s (game_installer.json per version, separated by spaces): ' "$dim" "$reset"
         read -r -a bases

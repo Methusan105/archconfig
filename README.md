@@ -242,6 +242,11 @@ Updates are named after the version they bring, so a release folder reads
 follows, so packing is all you do: pack the base, then each update with
 `--link` pointing at the previous manifest, and the chain builds itself.
 
+`--link` also takes the **URL** of a published base manifest: it fetches it,
+sets `next`, and writes the updated `game_installer.json` into the output folder
+for you to upload over the old one (it cannot write to a release itself).
+Launcher option 2 asks for that link on the payload path.
+
 Already have an update packed? `--link-only updatev461.691.json --link base/game_installer.json`
 registers it without repacking anything.
 

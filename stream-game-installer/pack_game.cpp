@@ -26,7 +26,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.10.0";
+constexpr const char* kVersion = "5.11.0";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -196,6 +196,19 @@ void remove_stale_parts(const fs::path& out_path) {
     }
 }
 
+
+// Reads a manifest over HTTP when the base lives in a release rather than on disk.
+bool fetch_remote_manifest(const std::string& url, std::string& body) {
+    const std::string command = "curl -fsSL --max-time 60 " + shell_quote(url) + " 2>/dev/null";
+    FILE* pipe = popen(command.c_str(), "r");
+    if (pipe == nullptr) return false;
+
+    char buffer[4096];
+    size_t got = 0;
+    body.clear();
+    while ((got = fread(buffer, 1, sizeof buffer, pipe)) > 0) body.append(buffer, got);
+    return pclose(pipe) == 0 && !body.empty();
+}
 
 std::string compact_key(const std::string& stamp) {
     std::string key;
@@ -367,6 +380,33 @@ int main(int argc, char* argv[]) {
                 }
             }
             if (link_manifests.empty()) fail("--link-only needs at least one --link target");
+
+            // "game_installer.json" is the name of a full pack's manifest; pointing a
+            // chain at it would link a manifest to itself. Name update manifests after
+            // the version they carry instead.
+            std::string reference = update.filename().string();
+            const std::string version = update_manifest.value("target_version", std::string());
+            if (reference == "game_installer.json" && !version.empty()) {
+                std::string safe;
+                for (char c : version) {
+                    if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_') {
+                        safe += c;
+                    } else if (!safe.empty() && safe.back() != '_') {
+                        safe += '_';
+                    }
+                }
+                while (!safe.empty() && safe.back() == '_') safe.pop_back();
+                reference = "update" + safe + ".json";
+
+                const fs::path renamed = update.parent_path() / reference;
+                std::error_code ec;
+                fs::rename(update, renamed, ec);
+                if (ec) {
+                    fail("rename " + update.string() + " to " + reference +
+                         " first, so the chain does not point at the base manifest");
+                }
+                std::cout << "  renamed " << update.filename().string() << " -> " << reference << "\n";
+            }
             for (const std::string& previous_path : link_manifests) {
                 const fs::path previous_file = fs::absolute(expand_tilde(previous_path));
                 json previous;
@@ -377,12 +417,12 @@ int main(int argc, char* argv[]) {
                         fail("not valid JSON: " + std::string(error.what()));
                     }
                 }
-                previous["next"] = update.filename().string();
+                previous["next"] = reference;
                 std::ofstream out(previous_file);
                 if (!out) fail("cannot write " + previous_file.string());
                 out << previous.dump(2) << std::endl;
                 std::cout << "  linked " << previous_file.filename().string() << " -> "
-                          << update.filename().string() << "\n";
+                          << reference << "\n";
             }
             return 0;
         }
@@ -608,15 +648,29 @@ int main(int argc, char* argv[]) {
         manifest_out << manifest.dump(2) << std::endl;
         manifest_out.close();
 
-        if (payload_mode) {
+        if (payload_mode && !fs::exists(out_path / "game_installer.json")) {
             std::ofstream alias(out_path / "game_installer.json");
             if (alias) alias << manifest.dump(2) << std::endl;
         }
 
         for (const std::string& previous_path : link_manifests) {
-            const fs::path previous_file = fs::absolute(expand_tilde(previous_path));
+            const bool remote = previous_path.rfind("http://", 0) == 0 ||
+                                previous_path.rfind("https://", 0) == 0;
+
             json previous;
-            {
+            fs::path previous_file;
+            if (remote) {
+                std::string body;
+                if (!fetch_remote_manifest(previous_path, body)) {
+                    fail("cannot fetch the base manifest at " + previous_path);
+                }
+                try {
+                    previous = json::parse(body);
+                } catch (const json::exception& error) {
+                    fail("base manifest is not valid JSON: " + std::string(error.what()));
+                }
+            } else {
+                previous_file = fs::absolute(expand_tilde(previous_path));
                 std::ifstream in(previous_file);
                 if (!in) fail("cannot read " + previous_file.string() + " to link the update into");
                 try {
@@ -630,6 +684,18 @@ int main(int argc, char* argv[]) {
                           << previous.value("next", std::string()) << "; replacing it" << std::endl;
             }
             previous["next"] = manifest_path.filename().string();
+
+            if (remote) {
+                // Cannot write back to a release: emit the updated base manifest here to upload.
+                const fs::path emitted = out_path / "game_installer.json";
+                std::ofstream out(emitted);
+                if (!out) fail("cannot write " + emitted.string());
+                out << previous.dump(2) << std::endl;
+                std::cout << "  updated base manifest written to " << emitted.string()
+                          << " (upload it over the old one)" << std::endl;
+                continue;
+            }
+
             std::ofstream out(previous_file);
             if (!out) fail("cannot write " + previous_file.string());
             out << previous.dump(2) << std::endl;
