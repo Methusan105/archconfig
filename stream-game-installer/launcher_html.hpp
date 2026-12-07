@@ -158,9 +158,16 @@ const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\\\Games\
 
 let mcurrent = "";
 async function browse() {
-  // Native chooser when the OS has one; the in-page browser otherwise.
+  // Native chooser when the OS has one; the in-page browser otherwise. The
+  // backend says whether a picker actually ran, so cancelling it does not pop a
+  // second dialog.
+  $("state").textContent = "Choosing a folder…";
   const r = await fetch("/api/pick-folder", {method:"POST"}).then(r => r.json()).catch(() => ({}));
-  if (r.path) { $("dir").value = r.path; updateSpace(); return; }
+  $("state").textContent = "Idle";
+  if (r.available) {
+    if (r.path) { $("dir").value = r.path; updateSpace(); }
+    return;
+  }
   await openDir($("dir").value.trim() || "");
   $("modal").style.display = "flex";
 }

@@ -77,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.20.1"
+$script:Version = "5.20.2"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -593,9 +593,16 @@ const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\Games\\"
 
 let mcurrent = "";
 async function browse() {
-  // Native chooser when the OS has one; the in-page browser otherwise.
+  // Native chooser when the OS has one; the in-page browser otherwise. The
+  // backend says whether a picker actually ran, so cancelling it does not pop a
+  // second dialog.
+  $("state").textContent = "Choosing a folder…";
   const r = await fetch("/api/pick-folder", {method:"POST"}).then(r => r.json()).catch(() => ({}));
-  if (r.path) { $("dir").value = r.path; updateSpace(); return; }
+  $("state").textContent = "Idle";
+  if (r.available) {
+    if (r.path) { $("dir").value = r.path; updateSpace(); }
+    return;
+  }
   await openDir($("dir").value.trim() || "");
   $("modal").style.display = "flex";
 }
@@ -811,16 +818,18 @@ function Invoke-LauncherUi {
             }
             elseif ($path -eq "/api/pick-folder" -and $method -eq "POST") {
                 $chosen = ""
+                $available = $false
                 try {
                     Add-Type -AssemblyName System.Windows.Forms | Out-Null
                     $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
                     $dialog.Description = "Choose a folder for the game"
+                    $available = $true
                     if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         $chosen = $dialog.SelectedPath
                     }
                     $dialog.Dispose()
-                } catch { }
-                Send-Json -Stream $stream -Value @{ path = $chosen }
+                } catch { $available = $false }
+                Send-Json -Stream $stream -Value @{ available = $available; path = $chosen }
             }
             elseif ($path -like "/api/space*") {
                 $target = if ($path -match 'path=([^&]*)') { [System.Uri]::UnescapeDataString($Matches[1]) } else { $env:USERPROFILE }

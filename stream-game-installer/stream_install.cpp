@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.20.1";
+constexpr const char* kVersion = "5.20.2";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1061,36 +1061,55 @@ json list_folders(const std::string& requested) {
 // through python3, which is the dialog GNOME (and Nautilus) actually uses. An
 // empty result means "no native picker", and the page falls back to its own
 // folder browser.
-std::string pick_folder_dialog() {
-    const char* gtk_script =
-        "import gi, os\n"
-        "gi.require_version('Gtk', '3.0')\n"
-        "from gi.repository import Gtk\n"
-        "d = Gtk.FileChooserDialog(title='Choose a folder', action=Gtk.FileChooserAction.SELECT_FOLDER)\n"
-        "d.add_buttons('Cancel', Gtk.ResponseType.CANCEL, 'Select', Gtk.ResponseType.OK)\n"
-        "d.set_current_folder(os.path.expanduser('~'))\n"
-        "r = d.run()\n"
-        "print(d.get_filename() or '')\n"
-        "d.destroy()\n";
+bool command_exists(const std::string& name) {
+    return std::system(("command -v " + name + " >/dev/null 2>&1").c_str()) == 0;
+}
 
-    const std::string commands[] = {
-        "zenity --file-selection --directory 2>/dev/null",
-        "kdialog --getexistingdirectory \"$HOME\" 2>/dev/null",
-        std::string("python3 -c ") + shell_quote(gtk_script) + " 2>/dev/null",
-    };
+std::string run_for_path(const std::string& command, bool& ran) {
+    FILE* pipe = popen(command.c_str(), "r");
+    if (pipe == nullptr) return "";
+    char buffer[4096];
+    std::string out;
+    size_t got = 0;
+    while ((got = fread(buffer, 1, sizeof buffer, pipe)) > 0) out.append(buffer, got);
+    const int status = pclose(pipe);
+    ran = (status == 0 || status == 1);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return status == 0 ? out : std::string();
+}
 
-    for (const std::string& command : commands) {
-        FILE* pipe = popen(command.c_str(), "r");
-        if (pipe == nullptr) continue;
-        char buffer[4096];
-        std::string out;
-        size_t got = 0;
-        while ((got = fread(buffer, 1, sizeof buffer, pipe)) > 0) out.append(buffer, got);
-        const int status = pclose(pipe);
-        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
-        if (status == 0 && !out.empty()) return out;
+// Native picker first: zenity, kdialog, then the GTK chooser GNOME itself uses
+// (through the installed python-gobject). `available` tells the page whether a
+// picker really ran, so a cancel does not trigger the in-page fallback.
+json pick_folder(const std::string& home) {
+    bool ran = false;
+
+    if (command_exists("zenity")) {
+        const std::string path = run_for_path("zenity --file-selection --directory 2>/dev/null", ran);
+        if (ran) return {{"available", true}, {"path", path}};
     }
-    return "";
+    if (command_exists("kdialog")) {
+        const std::string path =
+            run_for_path("kdialog --getexistingdirectory \"" + home + "\" 2>/dev/null", ran);
+        if (ran) return {{"available", true}, {"path", path}};
+    }
+    if (command_exists("python3")) {
+        const char* gtk_script =
+            "import gi, os\n"
+            "gi.require_version('Gtk', '3.0')\n"
+            "from gi.repository import Gtk\n"
+            "d = Gtk.FileChooserDialog(title='Choose a folder', action=Gtk.FileChooserAction.SELECT_FOLDER)\n"
+            "d.add_buttons('Cancel', Gtk.ResponseType.CANCEL, 'Select', Gtk.ResponseType.OK)\n"
+            "d.set_current_folder(os.path.expanduser('~'))\n"
+            "r = d.run()\n"
+            "print(d.get_filename() or '')\n"
+            "d.destroy()\n";
+        const std::string path =
+            run_for_path("python3 -c " + shell_quote(gtk_script) + " 2>/dev/null", ran);
+        if (ran) return {{"available", true}, {"path", path}};
+    }
+
+    return {{"available", false}, {"path", ""}};
 }
 
 void serve_client(int fd, const std::string& method, const std::string& path,
@@ -1153,7 +1172,8 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         return;
     }
     if (path == "/api/pick-folder" && method == "POST") {
-        respond_json({{"path", pick_folder_dialog()}});
+        const char* home = std::getenv("HOME");
+        respond_json(pick_folder(home != nullptr ? home : "/"));
         return;
     }
     if (path == "/api/install" && method == "POST") {
