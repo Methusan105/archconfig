@@ -334,7 +334,19 @@ ships with Windows 10 1803+ -- no compiler, no runtime to install.
 .\GameInstaller.ps1 -Mode pack -GameDir "C:\Games\MyGame" -OutputDir ".\packed" -PartSizeMb 2000
 ```
 
-It writes and reads the same v3 manifest as the Linux tool, so parts packed on
+It writes and reads the same manifests as the Linux tool, including the update
+chain: `-Payload -TargetVersion v461.691 -Link <base manifest>` packs an update
+and registers it in the manifest it follows, and installing the base then walks
+the chain to the newest version, skipping any step already recorded as applied.
+
+```powershell
+.\GameInstaller.ps1 -Mode pack -Payload -TargetVersion "v461.691" `
+    -Link https://github.com/OWNER/REPO/releases/download/TAG/game_installer.json `
+    -GameDir .\update-files -OutputDir .\packed\v461.691
+```
+
+The entry point is unchanged: `pack`, `install`, `check`, or the menu. It reads
+back the same v3 manifest, so parts packed on
 either platform install on the other. The same three behaviours carry over:
 no archive ever touches disk, a dropped connection resumes mid-part with
 `Range`, and a killed run checkpoints the last tar header it saw in

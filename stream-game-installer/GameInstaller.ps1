@@ -58,6 +58,12 @@ param(
     [string]$InputSource,
     [string]$InstallDir,
     [string]$UpdateFrom,
+    [switch]$Payload,
+    [string]$TargetVersion,
+    [Alias("Removed")]
+    [string]$RemovedList,
+    [string]$Link,
+    [string]$Requires,
     [string]$TarPath = "tar.exe"
 )
 
@@ -69,7 +75,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.6.0"
+$script:Version = "5.17.0"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -334,10 +340,23 @@ function Get-EpochSeconds {
 }
 
 function Write-InstallRecord {
-    param([string]$TargetPath, [string]$GameTitle, [string]$Created, [uint64]$ArchiveBytes)
+    param([string]$TargetPath, [string]$GameTitle, [string]$Created, [uint64]$ArchiveBytes,
+          [string]$TargetVersion)
+
+    $applied = @()
+    $recordPath = Join-Path $TargetPath ".stream-install.json"
+    if (Test-Path $recordPath) {
+        try {
+            $previous = Get-Content -Raw -Path $recordPath | ConvertFrom-Json
+            if ($previous.applied) { $applied = @($previous.applied) }
+        } catch { }
+    }
+    if ($TargetVersion -and ($applied -notcontains $TargetVersion)) { $applied += $TargetVersion }
 
     $record = [ordered]@{
         game_title    = $GameTitle
+        target_version = $TargetVersion
+        applied       = $applied
         created_utc   = $Created
         archive_bytes = $ArchiveBytes
         installed_at  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -575,6 +594,10 @@ function Invoke-PackGame {
     Write-Header -Style $style -Title "pack_game $($script:Version)" `
         -Details ("{0}  {1}  {2}  {3} files" -f $gameTitle, (Format-Bytes $totalBytes), (Get-Dot $style), $fileStructure.Count)
 
+    # Needed before the parts are written: payload parts are named after the version.
+    $safeVersion = if ($TargetVersion) { ($TargetVersion -replace '[^A-Za-z0-9._-]', '') } else { "update" }
+    if (-not $safeVersion) { $safeVersion = "update" }
+
     $patchMode = [bool]$UpdateFrom
     $removed = @()
     $changed = @()
@@ -662,7 +685,11 @@ function Invoke-PackGame {
         $offset = 0
         while ($offset -lt $bytesRead) {
             if ($null -eq $currentPartStream) {
-                $filename = "game_data.tar.{0:D4}" -f $partIndex
+                if ($Payload) {
+                    $filename = "update{0}.{1:D3}" -f $safeVersion, ($partIndex + 1)
+                } else {
+                    $filename = "game_data.tar.{0:D4}" -f $partIndex
+                }
                 $partPath = Join-Path $outPath $filename
                 $currentPartStream = [System.IO.File]::Open($partPath, [System.IO.FileMode]::Create)
                 [void]$partFilenames.Add($filename)
@@ -708,11 +735,28 @@ function Invoke-PackGame {
         $archiveParts += [ordered]@{ name = $partFilenames[$i]; size_bytes = [uint64]$partSizes[$i] }
     }
 
+    # PowerShell variable names are case-insensitive, so a local called $removedList
+    # is the same variable as the $RemovedList parameter and blanks it. Keep every
+    # name in this area distinct.
+    $deletePaths = @()
+    if ($RemovedList -and (Test-Path -LiteralPath $RemovedList)) {
+        $deletePaths = @(Get-Content -LiteralPath $RemovedList |
+            Where-Object { $_ -and -not $_.StartsWith("#") } | ForEach-Object { $_.Trim() })
+    }
+
+    # Computed before the literal: an `if` expression inside [ordered]@{} evaluates
+    # to $null here rather than to its value.
+    $patchFlag = [bool]($patchMode -or $Payload)
+    $removedFinal = if ($Payload) { @($deletePaths) } else { @($removed) }
+
     $manifest = [ordered]@{
         format                   = 4
-        patch                    = $patchMode
+        patch                    = $patchFlag
+        target_version           = $TargetVersion
+        applies_to               = $Requires
+        next                     = ""
+        removed                  = @($removedFinal)
         update_base              = $updateBase
-        removed                  = @($removed)
         game_title               = $gameTitle
         created_utc              = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         archive_bytes            = $archiveBytes
@@ -726,8 +770,34 @@ function Invoke-PackGame {
         try { Remove-Item -Path (Join-Path $outPath ".pack_filelist") -Force -ErrorAction SilentlyContinue } catch { }
     }
 
-    $manifestPath = Join-Path $outPath "game_installer.json"
+    $manifestPath = if ($Payload) { Join-Path $outPath ("update{0}.json" -f $safeVersion) }
+                    else { Join-Path $outPath "game_installer.json" }
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -Path $manifestPath -Encoding UTF8
+
+    if ($Payload -and -not $Link) {
+        $manifest | ConvertTo-Json -Depth 10 | Set-Content -Path (Join-Path $outPath "game_installer.json") -Encoding UTF8
+    }
+
+    if ($Link) {
+        $remote = $Link -match '^https?://'
+        $previous = $null
+        if ($remote) {
+            try { $previous = (Invoke-WebRequest -Uri $Link -UseBasicParsing -TimeoutSec 60).Content | ConvertFrom-Json }
+            catch { Write-Error "Cannot fetch the base manifest at $Link"; exit 1 }
+        } else {
+            if (-not (Test-Path $Link)) { Write-Error "Base manifest not found: $Link"; exit 1 }
+            $previous = Get-Content -Raw -Path $Link | ConvertFrom-Json
+        }
+        $previous | Add-Member -NotePropertyName next -NotePropertyValue (Split-Path $manifestPath -Leaf) -Force
+        if ($remote) {
+            $emit = Join-Path $outPath "game_installer.json"
+            $previous | ConvertTo-Json -Depth 10 | Set-Content -Path $emit -Encoding UTF8
+            Write-Host "  updated base manifest written to $emit (upload it over the old one)"
+        } else {
+            $previous | ConvertTo-Json -Depth 10 | Set-Content -Path $Link -Encoding UTF8
+            Write-Host ("  linked {0} -> {1}" -f (Split-Path $Link -Leaf), (Split-Path $manifestPath -Leaf))
+        }
+    }
 
     Write-Summary -Style $style `
         -Headline ("Packed into {0} parts  {1}  {2}" -f $archiveParts.Count, (Get-Dot $style), (Format-Bytes $archiveBytes)) `
@@ -735,6 +805,24 @@ function Invoke-PackGame {
 }
 
 # ------------------------- Mode: install -------------------------
+
+
+# Resolves the manifest's `next` against the release it came from, so a chain of
+# relative names works whether it is served over HTTP or read from disk.
+function Resolve-NextSource {
+    param($Manifest, $Resolved)
+
+    $next = [string]$Manifest.next
+    if (-not $next) { return "" }
+    if ($next -match '^https?://') { return $next }
+
+    if ($Resolved.ApiAssets.Count -gt 0 -and $Resolved.ApiAssets.ContainsKey($next)) {
+        return $Resolved.ApiAssets[$next]
+    }
+    if ($Resolved.DownloadBaseUrl) { return $Resolved.DownloadBaseUrl + $next }
+    if ($Resolved.LocalBaseDir) { return (Join-Path $Resolved.LocalBaseDir $next) }
+    return ""
+}
 
 function Invoke-StreamInstall {
     param(
@@ -803,6 +891,29 @@ function Invoke-StreamInstall {
     foreach ($item in @($manifest.archive_parts)) {
         if ($item -is [string]) { $parts += $item }
         elseif ($item.name) { $parts += [string]$item.name }
+    }
+
+    $currentVersion = [string]$manifest.target_version
+    $appliedNow = @()
+    $existingRecord = Join-Path $targetPath ".stream-install.json"
+    if (Test-Path $existingRecord) {
+        try {
+            $previousRecord = Get-Content -Raw -Path $existingRecord | ConvertFrom-Json
+            $appliedNow = @($previousRecord.applied)
+            if (-not $currentVersion) { $currentVersion = [string]$previousRecord.target_version }
+        } catch { }
+    }
+
+    if ($manifest.target_version -and ($appliedNow -contains [string]$manifest.target_version)) {
+        Write-Host ("  {0} is already applied" -f $manifest.target_version)
+        $nextSource = Resolve-NextSource -Manifest $manifest -Resolved $resolved
+        if ($nextSource) {
+            Write-Host "  looking for the next update"
+            Invoke-StreamInstall -InputSource $nextSource -InstallDir $targetPath
+        } else {
+            Write-Host "  nothing to do"
+        }
+        return
     }
 
     $resume = Read-ResumePoint -TargetPath $targetPath -GameTitle $gameTitle
@@ -1004,8 +1115,17 @@ function Invoke-StreamInstall {
     if ($removedCount -gt 0) { Write-Host ("  removed {0} file(s) the update dropped" -f $removedCount) }
 
     Write-InstallRecord -TargetPath $targetPath -GameTitle $gameTitle `
-        -Created (Format-Timestamp $manifest.created_utc) -ArchiveBytes ([uint64]$manifest.archive_bytes)
+        -Created (Format-Timestamp $manifest.created_utc) -ArchiveBytes ([uint64]$manifest.archive_bytes) `
+        -TargetVersion ([string]$manifest.target_version)
     Clear-ResumePoint -TargetPath $targetPath
+
+    $nextSource = Resolve-NextSource -Manifest $manifest -Resolved $resolved
+    if ($nextSource) {
+        Write-Host ("`n  next: {0}" -f $manifest.next)
+        Write-Host "  continuing with the following update"
+        Invoke-StreamInstall -InputSource $nextSource -InstallDir $targetPath
+        return
+    }
 
     $elapsed = $startTime.Elapsed.TotalSeconds
     $memberCount = @($manifest.structure).Count
