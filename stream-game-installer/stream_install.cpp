@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.21.1";
+constexpr const char* kVersion = "5.21.2";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;

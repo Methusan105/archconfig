@@ -77,7 +77,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.21.1"
+$script:Version = "5.21.2"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -586,8 +586,15 @@ function pick(tag) {
   $("picked").textContent = selected.name;
   const d = $("dir").value.trim();
   if (!d) $("dir").value = suggested(selected.name);
-  $("go").disabled = false;
+  refreshGo();
   updateSpace();
+}
+function refreshGo() {
+  const ready = !!selected && !!$("dir").value.trim();
+  $("go").disabled = !ready;
+  $("go").textContent = !selected ? "Pick a release"
+                     : !$("dir").value.trim() ? "Pick a folder"
+                     : "Install";
 }
 const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\Games\\" : (window.HOME_HINT || "~/Games/")) + name.replace(/[\/:*?"<>|]/g, "");
 
@@ -658,7 +665,7 @@ function startPolling() {
     } else {
       $("state").textContent = s.error ? s.error : (s.done ? "Finished" : "Stopped");
       if (s.done) $("stats").textContent = `${fmt(s.bytes)} written`;
-      $("go").disabled = !selected; $("stop").disabled = true;
+      refreshGo(); $("stop").disabled = true;
       clearInterval(poll);
     }
   }, 1000);
@@ -681,7 +688,8 @@ $("refresh").onclick = load;
 $("browse").onclick = browse;
 $("go").onclick = install;
 $("stop").onclick = stop;
-$("dir").onchange = updateSpace;
+$("dir").oninput = () => { refreshGo(); };
+$("dir").onchange = () => { refreshGo(); updateSpace(); };
 load();
 fetch("/api/home").then(r => r.json()).then(r => { if (r.home && !$("dir").value) $("dir").value = r.home + (navigator.userAgent.includes("Win") ? "\\Games" : "/Games"); }).catch(() => {});
 </script>

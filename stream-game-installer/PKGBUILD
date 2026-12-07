@@ -1,6 +1,6 @@
 # Maintainer: Methusan105 <methusan105@users.noreply.github.com>
 pkgname=stream-game-installer
-pkgver=5.21.1
+pkgver=5.21.2
 pkgrel=1
 pkgdesc="Zero-cache game archiver and direct-stream installer"
 arch=('x86_64')
@@ -18,10 +18,10 @@ source=('pack_game.cpp'
         'stream-installer.desktop'
         'LICENSE')
 
-sha256sums=('544fc002a21a9eb7f4e2e0d6261b690a6e7429e7ffb7a64f3558d1e03fb24df4'
-            '17879230ffb70106f58a57e1f9c8a575c33d597a66ef9f7f5966c82d0d451717'
+sha256sums=('3a2606c502443da1cd42bb16c80588eb24039878f68de8eba1407d5b8ffe9531'
+            '7d6ae9380c9840a5629dace17101b9ce30aa59905ea7ea8732a9548ba4e7a075'
             'c460638b96f8edc65b0bb935c78ab9a9b41a624d83233912c46343321bd16389'
-            '3f932f021538d6f4d9b708c4dca3b0c638edb4ea94e599caa512a625147dc101'
+            'b9c574d6bdc88f154319023cb146e1ecd82ca16cfe60385f87962dbe6205d1be'
             '74c1ef40fe4ee873b1eb7386d11a1b3ac8a184d5855f4957dff5048a4dda45df'
             '7c1da4b2fa68065b2602987f94c6ddf742a81b56f47456d9bf6368228ff90d41'
             '31352c710ce288f48e18e5ab221bf44cc3ce59c8cd349eb61a57fce70ff563fc')
