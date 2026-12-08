@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.10";
+constexpr const char* kVersion = "5.23.11";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -116,6 +116,12 @@ public:
         std::memcpy(chunk.data, source.data, source.size);
         tail_.store((current_tail + 1) % kRingCapacity, std::memory_order_release);
         return true;
+    }
+
+    // Drops whatever is queued. Only called between attempts, when the writer has
+    // already drained everything the failed transfer handed over.
+    void clear() {
+        tail_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     }
 
 private:
@@ -2549,6 +2555,11 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Where this part resumes from, and how much of it has arrived since, so a
+        // dropped connection continues mid-part instead of restarting it.
+        const uint64_t part_start_offset = start_offset;
+        uint64_t part_received = 0;
+
         for (int attempt = 1; !completed && attempt <= kMaxPartRetries; ++attempt) {
             const uint64_t before = downloaded.load(std::memory_order_relaxed);
 
@@ -2575,8 +2586,26 @@ int main(int argc, char* argv[]) {
                 break;
             }
             if (downloaded.load(std::memory_order_relaxed) != before) {
-                error = source.url + " failed mid-stream (" + curl_easy_strerror(result) +
-                        "); rerun the same command to resume from the last checkpoint";
+                // A dropped connection is not a reason to bin the run. Take the bytes
+                // that arrived, re-request the asset (which hands back a fresh signed
+                // redirect) and continue the range from the byte after them.
+                part_received += downloaded.load(std::memory_order_relaxed) - before;
+                start_offset = part_start_offset + part_received;
+                if (attempt == kMaxPartRetries) {
+                    error = source.url + " failed mid-stream (" + curl_easy_strerror(result) +
+                            "); rerun the same command to resume from the last checkpoint";
+                    break;
+                }
+                const int backoff_ms = std::min(8000, 500 * (1 << (attempt - 1)));
+                std::cerr << "\n  connection dropped (" << curl_easy_strerror(result)
+                          << "); re-requesting part " << (index + 1) << " from byte "
+                          << start_offset << ", attempt " << (attempt + 1) << "/"
+                          << kMaxPartRetries << std::endl;
+                std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+                continue;
+            }
+            if (start_offset > 0 && status == 200) {
+                error = source.url + " ignored the range request; rerun the same command to resume";
                 break;
             }
             if (attempt == kMaxPartRetries) {
