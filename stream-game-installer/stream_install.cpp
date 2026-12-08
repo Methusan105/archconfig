@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.15";
+constexpr const char* kVersion = "5.23.16";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1987,8 +1987,7 @@ int run_launcher_ui(const std::string& repo, int port) {
 
     if (following == manifest_url) fail("manifest points at itself as the next update");
 
-    std::cout << "\n  next: " << next << std::endl;
-    std::cout << "  continuing with the following update" << std::endl;
+    std::cout << "\n  step done - applying the update " << next << std::endl;
 
     const std::string self = "/proc/self/exe";
     execl(self.c_str(), self.c_str(), following.c_str(), target_path.c_str(),
@@ -2495,6 +2494,43 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // Manifests from before 5.23 carried part names only, and their sizes are what
+    // decide where a resumed transfer sits. Ask the server rather than trusting the
+    // extracted tree, which drifts from the archive as updates pile up.
+    std::vector<uint64_t> part_sizes;
+    bool part_sizes_known = !sources.empty();
+    for (const auto& entry : manifest["archive_parts"]) {
+        const uint64_t size = entry.is_object() ? entry.value("size_bytes", uint64_t {0}) : 0;
+        part_sizes.push_back(size);
+        if (size == 0) part_sizes_known = false;
+    }
+    if (!part_sizes_known && part_sizes.size() == sources.size()) {
+        part_sizes_known = true;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            if (part_sizes[i] > 0) continue;
+            const uint64_t size = remote_size(curl, sources[i].url,
+                                              sources[i].api_asset ? token : "",
+                                              sources[i].api_asset);
+            if (size == 0) {
+                part_sizes_known = false;
+                break;
+            }
+            part_sizes[i] = size;
+        }
+    }
+    if (part_sizes_known) {
+        if (resume.valid && resume.part > 0) {
+            uint64_t exact = resume.offset;
+            for (int i = 0; i < resume.part && i < static_cast<int>(part_sizes.size()); ++i) {
+                exact += part_sizes[static_cast<size_t>(i)];
+            }
+            resume_seed = exact;
+        }
+        uint64_t sum = 0;
+        for (uint64_t size : part_sizes) sum += size;
+        if (sum > 0 && (expected_bytes == 0 || resume.valid)) expected_bytes = sum;
+    }
+
     auto ring = std::make_unique<RingBuffer>();
     std::atomic<uint64_t> delivered {0};
     std::atomic<int> current_part {0};
@@ -2582,12 +2618,16 @@ int main(int argc, char* argv[]) {
             }
             last_print = now;
 
-            const double fraction =
+            // Rounding a part short of the end used to sit at 100% with an ETA of 0s
+            // while downloads continued; hold it at 99 until the last byte is in.
+            double fraction =
                 std::min(1.0, static_cast<double>(current) / static_cast<double>(expected_bytes));
+            if (fraction >= 1.0 && current < expected_bytes) fraction = 0.99;
             const double remaining = expected_bytes > current
                                          ? static_cast<double>(expected_bytes - current)
                                          : 0.0;
-            const std::string eta = smoothed > 0.0 ? ui::duration(remaining / smoothed) : "--";
+            const std::string eta =
+                (smoothed > 0.0 && remaining > 0.0) ? ui::duration(remaining / smoothed) : "--";
 
             progress.render(fraction,
                             ui::bytes(static_cast<double>(current)) + " / " +
@@ -2645,8 +2685,8 @@ int main(int argc, char* argv[]) {
         uint64_t start_offset = 0;
         if (resume.valid && static_cast<int>(index) == resume.part) {
             start_offset = resume.offset;
-            std::cout << "  part " << index << ": resuming at member boundary " << start_offset
-                      << std::endl;
+            std::cout << "  part " << (index + 1) << " of " << sources.size()
+                      << ": resuming at member boundary " << start_offset << std::endl;
         }
 
         scanner.reset(start_offset);
