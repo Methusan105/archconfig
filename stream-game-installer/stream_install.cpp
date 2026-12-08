@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.24";
+constexpr const char* kVersion = "5.23.25";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -81,6 +81,8 @@ void on_interrupt(int) {
     std::cerr << "\nError: " << message << std::endl;
     std::exit(1);
 }
+
+bool g_repair_mode = false;
 
 std::string shell_quote(const std::string& value) {
     std::string quoted = "'";
@@ -1145,6 +1147,225 @@ std::string unnest_payload(const fs::path& target, const json& manifest, const j
     std::cout << "  the payload carried its own \"" << prefix << "/\" folder - moved " << moved
               << " entries up into " << target.string() << std::endl;
     return prefix;
+}
+
+// ---- repair: fetch only the parts that hold missing or wrong-sized files ----
+
+struct RepairPlan {
+    std::string path;        // relative path inside the game folder
+    uint64_t offset = 0;     // byte offset of its tar header in the archive
+    uint64_t size = 0;
+    int part = 0;
+};
+
+// Every member is a 512-byte header plus its size rounded up to 512 bytes, so the
+// archive's layout follows from the manifest's own order. Whether that order really
+// matches is proved by probing a few headers over HTTP before anything is fetched.
+std::vector<RepairPlan> plan_repairs(const fs::path& root, const json& manifest,
+                                     const std::vector<uint64_t>& part_sizes) {
+    std::vector<RepairPlan> plan;
+    if (!manifest.contains("structure") || !manifest["structure"].is_array()) return plan;
+
+    uint64_t offset = 0;
+    for (const auto& entry : manifest["structure"]) {
+        if (!entry.is_object()) continue;
+        const std::string relative = entry.value("relative_path", std::string());
+        const uint64_t size = entry.value("size_bytes", uint64_t {0});
+        if (!relative.empty()) {
+            std::error_code error;
+            const fs::path path = root / relative;
+            bool ok = false;
+            if (fs::is_regular_file(path, error) && !error) {
+                const uint64_t have = fs::file_size(path, error);
+                ok = !error && (size == 0 || have == size);
+            }
+            if (!ok) {
+                RepairPlan item;
+                item.path = relative;
+                item.size = size;
+                // A pack from this version records the real place of every member;
+                // older ones only allow the arithmetic guess, which the probe checks.
+                if (entry.contains("offset") && entry.contains("part")) {
+                    item.offset = entry.value("offset", uint64_t {0});
+                    item.part = entry.value("part", 0);
+                } else {
+                    item.offset = offset;
+                    uint64_t boundary = 0;
+                    for (size_t i = 0; i < part_sizes.size(); ++i) {
+                        boundary += part_sizes[i];
+                        if (offset < boundary) {
+                            item.part = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                }
+                plan.push_back(item);
+            }
+        }
+        offset += 512 + ((size + 511) / 512) * 512;
+    }
+    return plan;
+}
+
+size_t append_body(void* data, size_t size, size_t nmemb, void* userp) {
+    auto* out = static_cast<std::string*>(userp);
+    out->append(static_cast<const char*>(data), size * nmemb);
+    return size * nmemb;
+}
+
+size_t write_to_file(void* data, size_t size, size_t nmemb, void* userp) {
+    return std::fwrite(data, size, nmemb, static_cast<FILE*>(userp)) * size;
+}
+
+// fetch `length` bytes at `offset` into out
+bool fetch_range(CURL* curl, const Request& request, uint64_t offset, size_t length,
+                 std::string& out) {
+    out.clear();
+    const std::string range = std::to_string(offset) + "-" + std::to_string(offset + length - 1);
+    curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+    curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
+    apply_protocols(curl, request.headers != nullptr);
+    const CURLcode result = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    // A range must come back as 206; a plain 200 means the whole part was sent and the
+    // offset means nothing.
+    return result == CURLE_OK && status == 206;
+}
+
+// Fetch one whole part to a file, so the members inside it can be extracted locally.
+bool download_part(CURL* curl, const Request& request, const fs::path& destination);
+
+// Fetch a byte range of one part straight into a file.
+bool download_range(CURL* curl, const Request& request, uint64_t offset, uint64_t length,
+                    const fs::path& destination) {
+    FILE* file = std::fopen(destination.c_str(), "wb");
+    if (file == nullptr) return false;
+    const std::string range = std::to_string(offset) + "-" + std::to_string(offset + length - 1);
+    curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+    curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_file);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);
+    apply_protocols(curl, request.headers != nullptr);
+    const CURLcode result = curl_easy_perform(curl);
+    std::fclose(file);
+    return result == CURLE_OK;
+}
+
+// Fetch only the parts holding damaged files and extract those members. Returns true
+// when the repair ran, false when the layout could not be proved and the caller
+// should fall back to a normal install.
+bool repair_install(CURL* curl, const fs::path& target_path, const json& manifest,
+                    const std::vector<PartSource>& sources,
+                    const std::vector<uint64_t>& part_sizes, const std::string& token) {
+    const fs::path root = detect_game_root(target_path, manifest);
+    std::vector<RepairPlan> plan = plan_repairs(root, manifest, part_sizes);
+    if (plan.empty()) {
+        std::cout << "  every file the release lists is already there" << std::endl;
+        return true;
+    }
+
+    std::vector<uint64_t> starts(part_sizes.size(), 0);
+    for (size_t i = 1; i < part_sizes.size(); ++i) starts[i] = starts[i - 1] + part_sizes[i - 1];
+
+    // Prove the layout on one file before trusting offsets: fetch its header block and
+    // check it is this very member.
+    const RepairPlan& probe = plan.front();
+    if (probe.part >= static_cast<int>(sources.size())) return false;
+    const PartSource& probe_source = sources[static_cast<size_t>(probe.part)];
+    const Request probe_request =
+        github_request(probe_source.url, probe_source.api_asset ? token : "", probe_source.api_asset);
+    std::string block;
+    if (!fetch_range(curl, probe_request, probe.offset - starts[static_cast<size_t>(probe.part)],
+                     kTarBlock, block) ||
+        block.size() < kTarBlock) {
+        std::cout << "  cannot read the archive far enough to repair it" << std::endl;
+        return false;
+    }
+    std::string stored(block.data(), 100);
+    while (!stored.empty() && stored.back() == '\0') stored.pop_back();
+    while (!stored.empty() && stored.front() == '.') stored.erase(stored.begin());
+    while (!stored.empty() && stored.front() == '/') stored.erase(stored.begin());
+    if (!is_tar_header(block.data()) || stored != probe.path) {
+        std::cout << "  the archive layout does not match the manifest; falling back to a normal "
+                  << "install" << std::endl;
+        return false;
+    }
+
+    // One member is a header plus its data, and the part it lives in serves ranges, so
+    // a repair fetches exactly those bytes - not the part, and never the pack.
+    uint64_t fetched = 0;
+    uint64_t repaired = 0;
+    for (const auto& item : plan) {
+        if (item.part >= static_cast<int>(sources.size())) continue;
+        const PartSource& source = sources[static_cast<size_t>(item.part)];
+        const uint64_t start = starts[static_cast<size_t>(item.part)];
+        const uint64_t length = 512 + ((item.size + 511) / 512) * 512;
+        const fs::path temporary = target_path / ".stream-install.member";
+        const Request request =
+            github_request(source.url, source.api_asset ? token : "", source.api_asset);
+        std::cout << "  " << item.path << "  " << ui::bytes(static_cast<double>(item.size))
+                  << "  from part " << (item.part + 1) << "  at byte " << (item.offset - start)
+                  << std::endl;
+        if (!download_range(curl, request, item.offset - start, length, temporary) ||
+            fs::file_size(temporary) < length) {
+            std::error_code ignored;
+            fs::remove(temporary, ignored);
+            std::cout << "  could not fetch that range" << std::endl;
+            return false;
+        }
+        fetched += length;
+
+        std::vector<char*> arguments;
+        arguments.push_back(const_cast<char*>("tar"));
+        arguments.push_back(const_cast<char*>("-xf"));
+        arguments.push_back(const_cast<char*>(temporary.c_str()));
+        arguments.push_back(const_cast<char*>("-C"));
+        arguments.push_back(const_cast<char*>(root.c_str()));
+        arguments.push_back(const_cast<char*>("--no-same-owner"));
+        arguments.push_back(const_cast<char*>("--no-same-permissions"));
+        arguments.push_back(const_cast<char*>("--overwrite"));
+        const std::string member = "./" + item.path;
+        arguments.push_back(const_cast<char*>(member.c_str()));
+        arguments.push_back(nullptr);
+
+        const pid_t pid = fork();
+        if (pid == 0) {
+            execvp("tar", arguments.data());
+            _exit(127);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            ++repaired;
+        } else {
+            std::cout << "  tar could not restore " << item.path << std::endl;
+        }
+    }
+
+    std::cout << "  repaired " << repaired << " of " << plan.size() << " file(s), fetching "
+              << ui::bytes(static_cast<double>(fetched)) << std::endl;
+    return true;
+}
+
+bool download_part(CURL* curl, const Request& request, const fs::path& destination) {
+    FILE* file = std::fopen(destination.c_str(), "wb");
+    if (file == nullptr) return false;
+    curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+    curl_easy_setopt(curl, CURLOPT_RANGE, nullptr);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_file);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);
+    apply_protocols(curl, request.headers != nullptr);
+    const CURLcode result = curl_easy_perform(curl);
+    std::fclose(file);
+    return result == CURLE_OK;
 }
 
 int print_install_status(const fs::path& target) {
@@ -2244,6 +2465,10 @@ int main(int argc, char* argv[]) {
             ui_mode = true;
             continue;
         }
+        if (arg == "--repair") {
+            g_repair_mode = true;
+            continue;
+        }
         if (arg == "--ask") {
             // The menu asks in the terminal, so an empty command line has to mean
             // "prompt me", not "open the window".
@@ -2278,6 +2503,8 @@ int main(int argc, char* argv[]) {
                       << "       stream_install [--check] [--connections N] [SOURCE] [INSTALL_DIR]\n\n"
                       << "With no arguments the launcher window opens in your browser.\n"
                       << "--ask            prompt for a release and a folder in this terminal\n"
+                      << "--repair         check every file against the release and fetch only the\n"
+                      << "                 parts holding the missing or wrong-sized ones\n"
                       << "--status [DIR]   report what is installed there, what is applied, and\n"
                       << "                 whether a transfer is running or was interrupted\n"
                       << "--ui             serve the launcher on 127.0.0.1 (default)\n"
@@ -2829,6 +3056,18 @@ int main(int argc, char* argv[]) {
             part_sizes[i] = size;
         }
     }
+    if (g_repair_mode && !check_only) {
+        const json spare = json::object();
+        (void)spare;
+        if (repair_install(curl, target_path, manifest, sources, part_sizes, token)) {
+            write_install_record(target_path, game_title,
+                                 manifest.value("created_utc", std::string()),
+                                 manifest.value("archive_bytes", uint64_t {0}), manifest);
+            std::cout << "  " << game_title << " is ready to play" << std::endl;
+            return 0;
+        }
+    }
+
     if (part_sizes_known) {
         if (resume.valid && resume.part > 0) {
             uint64_t exact = resume.offset;

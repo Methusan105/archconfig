@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <map>
 #include <set>
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -28,7 +30,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.24";
+constexpr const char* kVersion = "5.23.25";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -293,6 +295,84 @@ std::map<std::string, PreviousEntry> load_previous(
         }
     }
     return entries;
+}
+
+// Walks the finished parts header by header and records each member's byte offset, so
+// an installer can later refetch a single damaged file instead of a whole part.
+std::map<std::string, std::pair<uint64_t, int>> index_members(const fs::path& out_path,
+                                                             const std::string& part_prefix) {
+    std::map<std::string, std::pair<uint64_t, int>> found;
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(out_path)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind(part_prefix, 0) == 0) files.push_back(entry.path());
+    }
+    std::sort(files.begin(), files.end());
+
+    uint64_t absolute = 0;
+    for (size_t index = 0; index < files.size(); ++index) {
+        std::ifstream in(files[index], std::ios::binary);
+        if (!in) continue;
+        std::error_code size_error;
+        const uint64_t size = fs::file_size(files[index], size_error);
+        if (size_error) continue;
+
+        uint64_t pos = 0;
+        while (pos + 512 <= size) {
+            std::array<char, 512> block {};
+            in.seekg(static_cast<std::streamoff>(pos));
+            in.read(block.data(), block.size());
+            if (in.gcount() != static_cast<std::streamsize>(block.size())) break;
+
+            bool header = std::memcmp(block.data() + 257, "ustar", 5) == 0;
+            uint64_t stored = 0;
+            bool digits = false;
+            if (header) {
+                bool bad = false;
+                for (int i = 148; i < 156; ++i) {
+                    const char c = block[i];
+                    if (c == '\0' || c == ' ') break;
+                    if (c < '0' || c > '7') { bad = true; break; }
+                    digits = true;
+                    stored = stored * 8 + static_cast<uint64_t>(c - '0');
+                }
+                if (bad || !digits) header = false;
+            }
+            if (header) {
+                uint64_t sum = 0;
+                for (int i = 0; i < 512; ++i) {
+                    sum += (i >= 148 && i < 156) ? ' ' : static_cast<unsigned char>(block[i]);
+                }
+                if (sum != stored) header = false;
+            }
+            if (!header) {
+                pos += 512;
+                continue;
+            }
+
+            std::string name(block.data(), strnlen(block.data(), 100));
+            const char type = block[156];
+            uint64_t member_size = 0;
+            bool size_ok = false;
+            for (int i = 124; i < 136; ++i) {
+                const char c = block[i];
+                if (c == '\0' || c == ' ') break;
+                if (c < '0' || c > '7') { size_ok = false; break; }
+                size_ok = true;
+                member_size = member_size * 8 + static_cast<uint64_t>(c - '0');
+            }
+            if (!size_ok) member_size = 0;
+
+            while (name.rfind("./", 0) == 0) name = name.substr(2);
+            if (!name.empty() && (type == '0' || type == '\0') &&
+                found.find(name) == found.end()) {
+                found[name] = {absolute + pos, static_cast<int>(index)};
+            }
+            pos += 512 + ((member_size + 511) / 512) * 512;
+        }
+        absolute += size;
+    }
+    return found;
 }
 
 json collect_parts(const fs::path& out_path, const std::string& prefix, uint64_t& archive_bytes) {
@@ -603,7 +683,7 @@ int main(int argc, char* argv[]) {
 
         uint64_t total_bytes = 0;
         json symlinks = json::array();
-        const json structure = build_structure(game_path, total_bytes, symlinks);
+        json structure = build_structure(game_path, total_bytes, symlinks);
 
         const ui::Style style = ui::detect();
         ui::header(style, "pack_game",
@@ -706,6 +786,25 @@ int main(int argc, char* argv[]) {
         uint64_t archive_bytes = 0;
         const json archive_parts = collect_parts(out_path, part_prefix, archive_bytes);
         if (archive_parts.empty()) fail("no archive parts were produced");
+
+        // Record where every member sits, so a repair can fetch one file.
+        {
+            const auto members = index_members(out_path, part_prefix);
+            if (!members.empty()) {
+                json indexed = json::array();
+                for (const auto& entry : structure) {
+                    json item = entry;
+                    const std::string relative = entry.value("relative_path", std::string());
+                    const auto found = members.find(relative);
+                    if (found != members.end()) {
+                        item["offset"] = found->second.first;
+                        item["part"] = found->second.second;
+                    }
+                    indexed.push_back(item);
+                }
+                structure = indexed;
+            }
+        }
 
         json updates_index = json::array();
         for (const PatchPlan& plan : patches) {
