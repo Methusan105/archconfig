@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdint>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <nlohmann/json.hpp>
 
@@ -26,9 +28,20 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.9";
+constexpr const char* kVersion = "5.23.10";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
+
+// The launcher menu keeps SIGINT blocked so a cancelled pack does not take the
+// menu with it; installing a handler here overrides that, and the parts already
+// written stay on disk for a rerun.
+void on_interrupt(int) {
+    const char message[] =
+        "\n  interrupted - the parts written so far are kept; rerun to finish\n";
+    const ssize_t ignored = write(STDERR_FILENO, message, sizeof message - 1);
+    (void)ignored;
+    _exit(130);
+}
 
 [[noreturn]] void fail(const std::string& message) {
     std::cerr << "Error: " << message << std::endl;
@@ -305,6 +318,9 @@ json collect_parts(const fs::path& out_path, const std::string& prefix, uint64_t
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, on_interrupt);
+
     std::vector<std::string> update_bases;
     std::vector<std::string> positional;
     bool payload_mode = false;

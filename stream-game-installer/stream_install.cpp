@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.9";
+constexpr const char* kVersion = "5.23.10";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1739,6 +1739,10 @@ void serve_client(int fd, const std::string& method, const std::string& path,
     respond(400, "text/plain", "not found");
 }
 
+// One Ctrl-C asks the running transfers to stop; a second one quits the launcher.
+volatile sig_atomic_t g_launcher_interrupts = 0;
+void on_launcher_interrupt(int) { g_launcher_interrupts = g_launcher_interrupts + 1; }
+
 int run_launcher_ui(const std::string& repo, int port) {
     const std::string token = github_token();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) fail("curl initialisation failed");
@@ -1771,12 +1775,20 @@ int run_launcher_ui(const std::string& repo, int port) {
     port = chosen;
 
     // Ctrl-C belongs to whatever transfer is streaming: the launcher keeps serving
-    // the page, so cancelling one leaves you free to start another.
-    signal(SIGINT, SIG_IGN);
+    // the page, so cancelling one leaves you free to start another. A second one
+    // quits.
+    {
+        struct sigaction action {};
+        action.sa_handler = on_launcher_interrupt;
+        sigemptyset(&action.sa_mask);
+        // No SA_RESTART: accept() has to come back so the loop can see the flag.
+        action.sa_flags = 0;
+        sigaction(SIGINT, &action, nullptr);
+    }
 
     const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
     std::cout << "  Stream Game Installer launcher\n  " << url
-              << "\n  Ctrl-C stops a running transfer; Ctrl-\\ or closing this window quits\n"
+              << "\n  Ctrl-C stops the running transfers, Ctrl-C again quits\n"
               << std::endl;
 
     std::thread opener([url] {
@@ -1789,6 +1801,24 @@ int run_launcher_ui(const std::string& repo, int port) {
 
     UiState state;
     while (true) {
+        if (g_launcher_interrupts > 0) {
+            const int seen = g_launcher_interrupts;
+            g_launcher_interrupts = 0;
+            if (seen == 1) {
+                bool stopped = false;
+                for (auto& entry : state.jobs) {
+                    if (entry.second.child > 0) {
+                        kill(entry.second.child, SIGTERM);
+                        stopped = true;
+                    }
+                }
+                std::cout << "  [launcher] " << (stopped ? "stopped the running transfers" : "nothing to stop")
+                          << "; Ctrl-C again or close the window to quit" << std::endl;
+                continue;
+            }
+            std::cout << "  [launcher] closing" << std::endl;
+            break;
+        }
         const int client = accept(listener, nullptr, nullptr);
         if (client < 0) continue;
 
@@ -1858,6 +1888,7 @@ int main(int argc, char* argv[]) {
     bool check_only = false;
     bool force_reinstall = false;
     bool ui_mode = false;
+    bool ask_install = false;
     bool status_mode = false;
     int ui_port = kDefaultUiPort;
     std::string ui_repo = "Methusan105/Games-and-Programs";
@@ -1878,6 +1909,12 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--ui") {
             ui_mode = true;
+            continue;
+        }
+        if (arg == "--ask") {
+            // The menu asks in the terminal, so an empty command line has to mean
+            // "prompt me", not "open the window".
+            ask_install = true;
             continue;
         }
         if (arg == "--port") {
@@ -1907,6 +1944,7 @@ int main(int argc, char* argv[]) {
             std::cout << "Usage: stream_install [--ui [--port N] [--repo OWNER/NAME]]\n"
                       << "       stream_install [--check] [--connections N] [SOURCE] [INSTALL_DIR]\n\n"
                       << "With no arguments the launcher window opens in your browser.\n"
+                      << "--ask            prompt for a release and a folder in this terminal\n"
                       << "--status [DIR]   report what is installed there, what is applied, and\n"
                       << "                 whether a transfer is running or was interrupted\n"
                       << "--ui             serve the launcher on 127.0.0.1 (default)\n"
@@ -1934,7 +1972,7 @@ int main(int argc, char* argv[]) {
         return print_install_status(fs::absolute(expand_tilde(args.empty() ? "." : args.front())));
     }
 
-    if (ui_mode || args.empty()) {
+    if (ui_mode || (args.empty() && !ask_install)) {
         return run_launcher_ui(ui_repo, ui_port);
     }
 
