@@ -162,7 +162,38 @@ jobs:
           print("offset index present for", len(manifest["structure"]), "entries")
           PY
 
-          python3 -m http.server 8794 --directory "$work/out" >/dev/null 2>&1 &
+          # a repair asks for byte ranges, so the test server has to honour them
+          cat > "$work/range.py" <<'PY'
+          import http.server, os, sys
+          root, port = sys.argv[1], int(sys.argv[2])
+          class H(http.server.SimpleHTTPRequestHandler):
+              def __init__(self, *a, **k): super().__init__(*a, directory=root, **k)
+              def log_message(self, *a): pass
+              def do_GET(self):
+                  path = self.translate_path(self.path)
+                  if not os.path.isfile(path): return super().do_GET()
+                  size = os.path.getsize(path)
+                  start, end = 0, size - 1
+                  rng = self.headers.get("Range")
+                  if rng and rng.startswith("bytes="):
+                      a, _, b = rng[6:].partition("-")
+                      start = int(a) if a else 0
+                      end = int(b) if b else size - 1
+                  self.send_response(206 if rng else 200)
+                  self.send_header("Content-Length", str(end - start + 1))
+                  self.send_header("Accept-Ranges", "bytes")
+                  if rng: self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                  self.end_headers()
+                  with open(path, "rb") as f:
+                      f.seek(start)
+                      left = end - start + 1
+                      while left > 0:
+                          data = f.read(min(65536, left))
+                          if not data: break
+                          self.wfile.write(data); left -= len(data)
+          http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+          PY
+          python3 "$work/range.py" "$work/out" 8794 >/dev/null 2>&1 &
           server=$!
           sleep 1
           ./stream_install "http://127.0.0.1:8794/game_installer.json" "$work/inst" >/dev/null 2>&1
