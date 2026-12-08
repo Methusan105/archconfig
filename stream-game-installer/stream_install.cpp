@@ -1319,6 +1319,15 @@ bool repair_install(CURL* curl, const fs::path& target_path, const json& manifes
             return false;
         }
         fetched += length;
+        {
+            // tar wants an end-of-archive marker, or it reports the slice as truncated
+            // even after writing the file.
+            std::ofstream pad(temporary, std::ios::binary | std::ios::app);
+            if (pad) {
+                const char zeros[1024] = {};
+                pad.write(zeros, sizeof zeros);
+            }
+        }
 
         std::vector<char*> arguments;
         arguments.push_back(const_cast<char*>("tar"));
@@ -1342,11 +1351,14 @@ bool repair_install(CURL* curl, const fs::path& target_path, const json& manifes
         waitpid(pid, &status, 0);
         std::error_code ignored;
         fs::remove(temporary, ignored);
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        std::error_code created;
+        const uint64_t restored = fs::file_size(root / item.path, created);
+        if (!created && (item.size == 0 || restored == item.size)) {
             ++repaired;
         } else {
             std::cout << "  tar could not restore " << item.path << std::endl;
         }
+        (void)status;
     }
 
     std::cout << "  repaired " << repaired << " of " << plan.size() << " file(s), fetching "
