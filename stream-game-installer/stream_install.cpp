@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.21";
+constexpr const char* kVersion = "5.23.22";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -260,8 +260,6 @@ struct StreamContext {
     std::atomic<uint64_t>* downloaded;
     std::atomic<bool>* abort;
     TarScanner* scanner;
-    int spool_fd = -1;                     // copy of the current part, byte-exact resume
-    std::atomic<uint64_t>* spooled = nullptr;
 };
 
 // Moves bytes into the ring without touching the progress counter; parallel range
@@ -286,28 +284,9 @@ bool push_ring(StreamContext& ctx, const char* data, size_t size) {
     return true;
 }
 
-// Streams the archive to the disk copy too. A full disk must not end an install,
-// so a failed write just turns the spool off for the rest of the run.
-void spool_bytes(StreamContext& ctx, const char* data, size_t size) {
-    if (ctx.spool_fd < 0) return;
-    size_t done = 0;
-    while (done < size) {
-        const ssize_t n = write(ctx.spool_fd, data + done, size - done);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            close(ctx.spool_fd);
-            ctx.spool_fd = -1;
-            return;
-        }
-        done += static_cast<size_t>(n);
-    }
-    if (ctx.spooled != nullptr) ctx.spooled->fetch_add(size, std::memory_order_relaxed);
-}
-
 bool push_bytes(StreamContext& ctx, const char* data, size_t size) {
     if (!push_ring(ctx, data, size)) return false;
     ctx.downloaded->fetch_add(size, std::memory_order_relaxed);
-    spool_bytes(ctx, data, size);
     return true;
 }
 
@@ -1032,6 +1011,49 @@ RangeResult stream_part_parallel(const std::string& url, const std::string& toke
 
 // `--status [DIR]`: what is installed, what is applied, and whether a transfer is
 // in flight or was interrupted — the console answer to "where did it get to?".
+// Where the game's files actually are: count how many of the pack's top-level names
+// exist at the install root and inside each folder under it, and take the best match.
+// This finds a game that was installed before the record knew its own layout.
+fs::path detect_game_root(const fs::path& target, const json& manifest) {
+    std::set<std::string> tops;
+    if (manifest.contains("structure") && manifest["structure"].is_array()) {
+        for (const auto& entry : manifest["structure"]) {
+            if (!entry.is_object()) continue;
+            const std::string path = entry.value("relative_path", std::string());
+            const size_t slash = path.find('/');
+            tops.insert(slash == std::string::npos || slash == 0 ? path : path.substr(0, slash));
+        }
+    }
+    if (tops.empty()) return target;
+
+    auto score = [&](const fs::path& candidate) {
+        int hits = 0;
+        std::error_code ec;
+        for (const auto& name : tops) {
+            if (fs::exists(candidate / name, ec) && !ec) ++hits;
+        }
+        return hits;
+    };
+
+    const int at_root = score(target);
+    int best = at_root;
+    fs::path best_path = target;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(target, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code type_error;
+        if (!entry.is_directory(type_error) || type_error) continue;
+        const int hits = score(entry.path());
+        if (hits > best) {
+            best = hits;
+            best_path = entry.path();
+        }
+    }
+    const int needed = std::max(2, static_cast<int>(tops.size()) / 2);
+    if (best_path != target && best >= needed) return best_path;
+    return target;
+}
+
 // A pack made from one level too high carries its own "<name>/" tree. Applied to a
 // game that already lives at the root, that leaves a second copy of the game beside
 // the real one, so detect it against the install record and move the files up.
@@ -1654,8 +1676,6 @@ void serve_client(int fd, const std::string& method, const std::string& path,
                     {"rate", job.rate},
                     {"part", part + 1},
                     {"parts", parts},
-                    {"spool", !job.dir.empty() &&
-                                  fs::exists(fs::path(job.dir) / ".stream-install.spool")},
                     {"resume_percent", resume_percent},
                     {"resume_part", resume_part},
                     {"resume_parts", resume_parts},
@@ -1673,7 +1693,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         return;
     }
     if (path.rfind("/api/caps", 0) == 0) {
-        respond_json({{"connections", true}, {"pause", true}, {"spool", true}, {"port", 0}});
+        respond_json({{"connections", true}, {"pause", true}, {"port", 0}});
         return;
     }
     if (path.rfind("/api/home", 0) == 0) {
@@ -1785,30 +1805,6 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         job.paused = false;
         state.last_dir = dir;
         respond_json({{"ok", true}});
-        return;
-    }
-    if (path == "/api/spool" && method == "POST") {
-        json request;
-        try { request = json::parse(body); } catch (const json::exception&) {
-            respond_json({{"ok", false}, {"error", "bad request"}});
-            return;
-        }
-        const std::string dir = request.value("dir", std::string());
-        const bool on = request.value("on", false);
-        if (dir.empty()) {
-            respond_json({{"ok", false}, {"error", "pick a folder first"}});
-            return;
-        }
-        std::error_code error;
-        const fs::path marker = fs::path(dir) / ".stream-install.spool";
-        if (on) {
-            fs::create_directories(dir, error);
-            std::ofstream out(marker);
-            if (out) out << "keep the part being downloaded on disk\n";
-        } else {
-            fs::remove(marker, error);
-        }
-        respond_json({{"ok", true}, {"on", on}});
         return;
     }
     if (path.rfind("/api/jobs", 0) == 0) {
@@ -2195,8 +2191,6 @@ int main(int argc, char* argv[]) {
     bool force_reinstall = false;
     bool ui_mode = false;
     bool ask_install = false;
-    bool spool_mode = false;
-    bool spool_forced = false;
     bool status_mode = false;
     int ui_port = kDefaultUiPort;
     std::string ui_repo = "Methusan105/Games-and-Programs";
@@ -2217,16 +2211,6 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--ui") {
             ui_mode = true;
-            continue;
-        }
-        if (arg == "--no-spool") {
-            spool_mode = false;
-            spool_forced = true;
-            continue;
-        }
-        if (arg == "--spool") {
-            spool_mode = true;
-            spool_forced = true;
             continue;
         }
         if (arg == "--ask") {
@@ -2263,8 +2247,6 @@ int main(int argc, char* argv[]) {
                       << "       stream_install [--check] [--connections N] [SOURCE] [INSTALL_DIR]\n\n"
                       << "With no arguments the launcher window opens in your browser.\n"
                       << "--ask            prompt for a release and a folder in this terminal\n"
-                      << "--no-spool       do not keep the part being downloaded on disk; a\n"
-                      << "                 resume then restarts at the last tar file header\n"
                       << "--status [DIR]   report what is installed there, what is applied, and\n"
                       << "                 whether a transfer is running or was interrupted\n"
                       << "--ui             serve the launcher on 127.0.0.1 (default)\n"
@@ -2673,7 +2655,16 @@ int main(int argc, char* argv[]) {
         if (record_in) {
             try { record_in >> existing; } catch (const json::exception&) { existing = json::object(); }
         }
-        const std::string root = existing.value("root_prefix", std::string());
+        std::string root = existing.value("root_prefix", std::string());
+        if (root.empty()) {
+            // No record of the layout: compare the pack's paths with the folders that
+            // are really there.
+            const fs::path detected = detect_game_root(target_path, manifest);
+            if (detected != target_path) {
+                const fs::path relative = fs::relative(detected, target_path);
+                if (!relative.empty()) root = relative.string();
+            }
+        }
         if (!root.empty() && fs::is_directory(target_path / root)) {
             // Follow the game rather than the payload's shape: if the update's top
             // level names are not in the install root but are inside the folder the
@@ -2882,20 +2873,7 @@ int main(int argc, char* argv[]) {
     });
 
     TarScanner scanner;
-    // The part being streamed is also written to disk, so a resume continues at the
-    // exact byte instead of the last tar header. One part of scratch space, and the
-    // extraction still runs while the next part downloads.
-    // The folder remembers the choice: a file there means keep parts on disk.
-    if (!spool_forced) {
-        std::error_code marker_error;
-        spool_mode = fs::exists(target_path / ".stream-install.spool", marker_error) &&
-                     !marker_error;
-    }
-    const fs::path spool_path = target_path / ".stream-install.part";
-    std::atomic<uint64_t> spooled {0};
-    const bool spool_wanted = spool_mode && connections == 1;
     StreamContext ctx {ring.get(), &downloaded, &abort, &scanner};
-    ctx.spooled = &spooled;
     bool range_supported = connections > 1;
     std::string error;
 
@@ -2914,10 +2892,8 @@ int main(int argc, char* argv[]) {
             if (best_part >= 0) {
                 const int part = current_part.load(std::memory_order_relaxed);
                 const bool here = scanner.have() && best_part == part;
-                const bool spool_here = here && spooled.load() > 0 && ctx.spool_fd >= 0;
-                save_resume(target_path, game_title, best_part,
-                            spool_here ? spooled.load() : scanner.header_offset(),
-                            scanner.header_offset(), spool_here);
+                save_resume(target_path, game_title, best_part, scanner.header_offset(),
+                            scanner.header_offset(), false);
                 if (expected_bytes > 0) {
                     // Byte accounting, not part sizes: older manifests list the parts
                     // by name only, which used to make every percentage 0.
@@ -2929,8 +2905,7 @@ int main(int argc, char* argv[]) {
                     } else if (here) {
                         base = part_base.load(std::memory_order_relaxed);
                     }
-                    const uint64_t reached =
-                        base + (spool_here ? spooled.load() : scanner.header_offset());
+                    const uint64_t reached = base + scanner.header_offset();
                     const int percent = static_cast<int>(
                         std::min<uint64_t>(100, reached * 100 / expected_bytes));
                     g_resume_percent = percent;
@@ -2957,65 +2932,8 @@ int main(int argc, char* argv[]) {
                       << ": resuming at member boundary " << start_offset << std::endl;
         }
 
-        uint64_t scanner_start = start_offset;
-        if (spool_wanted) {
-            std::error_code size_error;
-            const bool resume_here = resume.valid && resume.spool && resume.header_valid &&
-                                     resume.part == static_cast<int>(index) &&
-                                     fs::exists(spool_path);
-            bool replayed = false;
-            if (resume_here) {
-                const uint64_t have = fs::file_size(spool_path, size_error);
-                bool header_ok = false;
-                if (!size_error && have > resume.header + kTarBlock) {
-                    std::ifstream probe(spool_path, std::ios::binary);
-                    std::array<char, kTarBlock> block {};
-                    if (probe) {
-                        probe.seekg(static_cast<std::streamoff>(resume.header));
-                        probe.read(block.data(), block.size());
-                        header_ok = probe.gcount() == static_cast<std::streamsize>(block.size()) &&
-                                    is_tar_header(block.data());
-                    }
-                }
-                if (header_ok) {
-                    std::ifstream spool(spool_path, std::ios::binary);
-                    if (spool) {
-                        spool.seekg(static_cast<std::streamoff>(resume.header));
-                        std::vector<char> buffer(kChunkSize);
-                        uint64_t left = have - resume.header;
-                        while (left > 0 && !abort.load(std::memory_order_acquire)) {
-                            const size_t want =
-                                static_cast<size_t>(std::min<uint64_t>(left, buffer.size()));
-                            spool.read(buffer.data(), static_cast<std::streamsize>(want));
-                            const size_t got = static_cast<size_t>(spool.gcount());
-                            if (got == 0) break;
-                            if (!push_ring(ctx, buffer.data(), got)) break;
-                            left -= got;
-                        }
-                        if (left == 0) {
-                            spooled.store(have, std::memory_order_relaxed);
-                            start_offset = have;
-                            scanner_start = resume.header;
-                            replayed = true;
-                            std::cout << "  part " << (index + 1) << ": resuming from the disk "
-                                      << "copy at byte " << have << " ("
-                                      << ui::bytes(static_cast<double>(have - resume.header))
-                                      << " re-read, nothing refetched)" << std::endl;
-                        }
-                    }
-                }
-            }
-            if (!replayed) {
-                std::error_code ignored;
-                fs::remove(spool_path, ignored);
-                spooled.store(0, std::memory_order_relaxed);
-                scanner_start = start_offset;
-            }
-            ctx.spool_fd = open(spool_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-        }
-
         scanner.set_part(static_cast<int>(index));
-        scanner.reset(scanner_start);
+        scanner.reset(start_offset);
         if (resume.valid && static_cast<int>(index) == resume.part) resume.valid = false;
         // The counter already includes the byte this part resumes at, so take it off
         // or the checkpoint would count that offset twice.
@@ -3120,14 +3038,7 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
         }
         if (!completed && error.empty()) error = source.url + " was not downloaded";
-        if (ctx.spool_fd >= 0) {
-            close(ctx.spool_fd);
-            ctx.spool_fd = -1;
-        }
         if (completed) {
-            std::error_code ignored;
-            fs::remove(spool_path, ignored);
-            spooled.store(0, std::memory_order_relaxed);
             // No checkpoint here: only the scanner knows a point tar can rejoin, and
             // the next part may well begin in the middle of a file.
         }
