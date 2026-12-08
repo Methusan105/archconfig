@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.17";
+constexpr const char* kVersion = "5.23.18";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1987,7 +1987,18 @@ int run_launcher_ui(const std::string& repo, int port) {
 
     if (following == manifest_url) fail("manifest points at itself as the next update");
 
-    std::cout << "\n  step done - applying the update " << next << std::endl;
+    // Say plainly what just finished and what happens next: a chain of four updates
+    // otherwise looks like one long download that never ends.
+    const std::string title = manifest.value("game_title", std::string("the game"));
+    const std::string version = manifest.value("target_version", std::string());
+    if (manifest.value("patch", false)) {
+        std::cout << "\n  " << title;
+        if (!version.empty()) std::cout << " " << version;
+        std::cout << " is patched - on to the next update: " << next << std::endl;
+    } else {
+        std::cout << "\n  " << title << " is installed - now applying the updates that came "
+                  << "with this release, starting with " << next << std::endl;
+    }
 
     const std::string self = "/proc/self/exe";
     execl(self.c_str(), self.c_str(), following.c_str(), target_path.c_str(),
@@ -2860,5 +2871,15 @@ int main(int argc, char* argv[]) {
                     "  " + ui::bytes(static_cast<double>(expected_bytes)) + "  in  " +
                     ui::duration(elapsed) + "  (" + rate + ")",
                 target_path.string());
+
+    // The last manifest in a chain has nothing to follow, so this is where the run
+    // really ends.
+    if (manifest.value("patch", false)) {
+        std::cout << "  all updates applied - " << game_title << " is up to date and ready to play"
+                  << std::endl;
+    } else {
+        std::cout << "  " << game_title << " is ready to play" << std::endl;
+    }
+    std::cout << std::endl;
     return 0;
 }

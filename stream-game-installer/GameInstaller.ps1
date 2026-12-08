@@ -2036,8 +2036,13 @@ function Invoke-StreamInstall {
 
     $nextSource = Resolve-NextSource -Manifest $manifest -Resolved $resolved
     if ($nextSource) {
-        Write-Host ("`n  next: {0}" -f $manifest.next)
-        Write-Host "  continuing with the following update"
+        if ($manifest.patch) {
+            $here = if ($manifest.target_version) { " $($manifest.target_version)" } else { "" }
+            Write-Host ("`n  {0}{1} is patched - on to the next update: {2}" -f $gameTitle, $here, $manifest.next)
+        }
+        else {
+            Write-Host ("`n  {0} is installed - now applying the updates that came with this release, starting with {1}" -f $gameTitle, $manifest.next)
+        }
         Invoke-StreamInstall -InputSource $nextSource -InstallDir $targetPath
         return
     }
@@ -2049,6 +2054,13 @@ function Invoke-StreamInstall {
         -Headline ("Installed {0} files  {1}  {2} in {3}  ({4})" -f $memberCount, (Get-Dot $style), `
             (Format-Bytes $bytesProcessed), (Format-Time $elapsed), $rate) `
         -Path $targetPath
+    if ($manifest.patch) {
+        Write-Host ("  all updates applied - {0} is up to date and ready to play" -f $gameTitle)
+    }
+    else {
+        Write-Host ("  {0} is ready to play" -f $gameTitle)
+    }
+    Write-Host ""
 }
 
 function Restore-Symlinks {
