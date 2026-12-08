@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.16";
+constexpr const char* kVersion = "5.23.17";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -2504,7 +2504,10 @@ int main(int argc, char* argv[]) {
         part_sizes.push_back(size);
         if (size == 0) part_sizes_known = false;
     }
-    if (!part_sizes_known && part_sizes.size() == sources.size()) {
+    if (!part_sizes_known && part_sizes.size() == sources.size() &&
+        (resume.valid || expected_bytes == 0)) {
+        // Only a resume or a manifest without a byte total needs this: a fresh
+        // install would otherwise spend 82 HEAD requests on numbers it will not use.
         part_sizes_known = true;
         for (size_t i = 0; i < sources.size(); ++i) {
             if (part_sizes[i] > 0) continue;
