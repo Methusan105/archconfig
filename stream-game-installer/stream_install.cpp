@@ -1239,6 +1239,22 @@ bool fetch_range(CURL* curl, const Request& request, uint64_t offset, size_t len
 // Fetch one whole part to a file, so the members inside it can be extracted locally.
 bool download_part(CURL* curl, const Request& request, const fs::path& destination);
 
+// Append a byte range of one part to an open file.
+bool download_range_into(CURL* curl, const Request& request, uint64_t offset, uint64_t length,
+                         FILE* out) {
+    const std::string range = std::to_string(offset) + "-" + std::to_string(offset + length - 1);
+    curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, request.headers);
+    curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_file);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
+    apply_protocols(curl, request.headers != nullptr);
+    const CURLcode result = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    return result == CURLE_OK && status == 206;
+}
+
 // Fetch a byte range of one part straight into a file.
 bool download_range(CURL* curl, const Request& request, uint64_t offset, uint64_t length,
                     const fs::path& destination) {
@@ -1303,22 +1319,46 @@ bool repair_install(CURL* curl, const fs::path& target_path, const json& manifes
     for (const auto& item : plan) {
         if (item.part >= static_cast<int>(sources.size())) continue;
         const PartSource& source = sources[static_cast<size_t>(item.part)];
-        const uint64_t start = starts[static_cast<size_t>(item.part)];
+        const std::vector<uint64_t>& starts_ref = starts;
+        (void)starts_ref;
         const uint64_t length = 512 + ((item.size + 511) / 512) * 512;
         const fs::path temporary = target_path / ".stream-install.member";
-        const Request request =
-            github_request(source.url, source.api_asset ? token : "", source.api_asset);
         std::cout << "  " << item.path << "  " << ui::bytes(static_cast<double>(item.size))
-                  << "  from part " << (item.part + 1) << "  at byte " << (item.offset - start)
-                  << std::endl;
-        if (!download_range(curl, request, item.offset - start, length, temporary) ||
-            fs::file_size(temporary) < length) {
+                  << "  from part " << (item.part + 1) << "  at byte "
+                  << (item.offset - starts[static_cast<size_t>(item.part)]) << std::endl;
+
+        // A member can straddle a part boundary, so the slice is read part by part
+        // until the header plus the data are complete.
+        std::error_code truncate_error;
+        fs::remove(temporary, truncate_error);
+        uint64_t remaining = length;
+        uint64_t position = item.offset;
+        for (int index = item.part; index < static_cast<int>(sources.size()) && remaining > 0;
+             ++index) {
+            const PartSource& piece = sources[static_cast<size_t>(index)];
+            const uint64_t part_start = starts[static_cast<size_t>(index)];
+            const uint64_t part_end = part_start + part_sizes[static_cast<size_t>(index)];
+            if (position >= part_end) continue;
+            const uint64_t wanted = std::min(remaining, part_end - position);
+            const Request request =
+                github_request(piece.url, piece.api_asset ? token : "", piece.api_asset);
+            FILE* out = std::fopen(temporary.c_str(), "ab");
+            if (out == nullptr) break;
+            const bool ok = download_range_into(curl, request, position - part_start, wanted, out);
+            std::fclose(out);
+            if (!ok) break;
+            fetched += wanted;
+            remaining -= wanted;
+            position += wanted;
+        }
+        std::error_code size_error;
+        const uint64_t got = fs::file_size(temporary, size_error);
+        if (remaining > 0 || size_error || got < length) {
             std::error_code ignored;
             fs::remove(temporary, ignored);
             std::cout << "  could not fetch that range" << std::endl;
             return false;
         }
-        fetched += length;
         {
             // tar wants an end-of-archive marker, or it reports the slice as truncated
             // even after writing the file.
