@@ -185,6 +185,22 @@ bool is_tar_header(const char* block) {
 // real member boundary and never has to guess or scan.
 class TarScanner {
 public:
+    void set_part(int part) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        part_hint_ = part;
+    }
+
+    // Survives reset(): the newest header anywhere in the archive, with its part.
+    int header_part() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return best_part_;
+    }
+
+    uint64_t header_offset() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return best_offset_;
+    }
+
     void reset(uint64_t offset_in_part) {
         std::lock_guard<std::mutex> lock(mutex_);
         position_ = offset_in_part - offset_in_part % kTarBlock;
@@ -207,6 +223,8 @@ public:
                 if (is_tar_header(block_.data())) {
                     last_header_ = block_start_;
                     have_ = true;
+                    best_part_ = part_hint_;
+                    best_offset_ = block_start_;
                 }
                 block_start_ += kTarBlock;
                 filled_ = 0;
@@ -232,6 +250,9 @@ private:
     uint64_t block_start_ = 0;
     uint64_t last_header_ = 0;
     bool have_ = false;
+    int part_hint_ = 0;
+    int best_part_ = -1;
+    uint64_t best_offset_ = 0;
 };
 
 struct StreamContext {
@@ -492,6 +513,7 @@ struct ResumePoint {
     int part = 0;
     uint64_t offset = 0;   // bytes of this part already on disk (spool) or a header
     uint64_t header = 0;   // last tar header, where the extractor can rejoin
+    bool header_valid = false;  // a header was actually seen in this part
     bool spool = false;    // offset counts spooled bytes, not just a header
 };
 
@@ -518,7 +540,10 @@ ResumePoint load_resume(const fs::path& target, const std::string& game_title) {
     try {
         point.part = std::stoi(fields["part"]);
         point.offset = std::stoull(fields["offset"]);
-        if (fields.count("header") != 0) point.header = std::stoull(fields["header"]);
+        if (fields.count("header") != 0) {
+            point.header = std::stoull(fields["header"]);
+            point.header_valid = true;
+        }
         point.spool = fields.count("spool") != 0 && fields["spool"] == "1";
         point.valid = point.part >= 0;
     } catch (const std::exception&) {
@@ -531,7 +556,10 @@ ResumePoint load_resume(const fs::path& target, const std::string& game_title) {
 void save_resume(const fs::path& target, const std::string& game_title, int part,
                  uint64_t offset, uint64_t header = 0, bool spool = false) {
     const fs::path path = state_file(target);
-    const fs::path tmp = path.string() + ".tmp";
+    // Two threads checkpoint (the timer and the part boundary), so each needs its own
+    // scratch file: sharing one produced a state file with fields written twice.
+    static std::atomic<unsigned> writer {0};
+    const fs::path tmp = path.string() + ".tmp" + std::to_string(writer.fetch_add(1) % 64);
     {
         std::ofstream out(tmp, std::ios::trunc);
         if (!out) return;
@@ -2751,21 +2779,31 @@ int main(int argc, char* argv[]) {
         while (checkpointing.load(std::memory_order_acquire)) {
             checkpoint_wake.wait_for(lock, std::chrono::seconds(2));
             if (!checkpointing.load(std::memory_order_acquire)) break;
-            if (scanner.have() || spooled.load() > 0) {
+            const int best_part = scanner.header_part();
+            if (best_part >= 0) {
                 const int part = current_part.load(std::memory_order_relaxed);
-                const uint64_t offset =
-                    spooled.load() > 0 ? spooled.load() : scanner.last_header();
-                save_resume(target_path, game_title, part, offset, scanner.last_header(),
-                            spooled.load() > 0);
+                const bool here = scanner.have() && best_part == part;
+                const bool spool_here = here && spooled.load() > 0 && ctx.spool_fd >= 0;
+                save_resume(target_path, game_title, best_part,
+                            spool_here ? spooled.load() : scanner.header_offset(),
+                            scanner.header_offset(), spool_here);
                 if (expected_bytes > 0) {
                     // Byte accounting, not part sizes: older manifests list the parts
                     // by name only, which used to make every percentage 0.
+                    uint64_t base = 0;
+                    if (part_sizes_known) {
+                        for (int i = 0; i < best_part && i < static_cast<int>(part_sizes.size()); ++i) {
+                            base += part_sizes[static_cast<size_t>(i)];
+                        }
+                    } else if (here) {
+                        base = part_base.load(std::memory_order_relaxed);
+                    }
                     const uint64_t reached =
-                        part_base.load(std::memory_order_relaxed) + offset;
+                        base + (spool_here ? spooled.load() : scanner.header_offset());
                     const int percent = static_cast<int>(
                         std::min<uint64_t>(100, reached * 100 / expected_bytes));
                     g_resume_percent = percent;
-                    g_resume_part = part + 1;
+                    g_resume_part = best_part + 1;
                     g_resume_parts = static_cast<int>(sources.size());
                 }
             }
@@ -2791,7 +2829,7 @@ int main(int argc, char* argv[]) {
         uint64_t scanner_start = start_offset;
         if (spool_wanted) {
             std::error_code size_error;
-            const bool resume_here = resume.valid && resume.spool &&
+            const bool resume_here = resume.valid && resume.spool && resume.header_valid &&
                                      resume.part == static_cast<int>(index) &&
                                      fs::exists(spool_path);
             bool replayed = false;
@@ -2834,6 +2872,7 @@ int main(int argc, char* argv[]) {
             ctx.spool_fd = open(spool_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
         }
 
+        scanner.set_part(static_cast<int>(index));
         scanner.reset(scanner_start);
         if (resume.valid && static_cast<int>(index) == resume.part) resume.valid = false;
         // The counter already includes the byte this part resumes at, so take it off
@@ -2947,9 +2986,8 @@ int main(int argc, char* argv[]) {
             std::error_code ignored;
             fs::remove(spool_path, ignored);
             spooled.store(0, std::memory_order_relaxed);
-            if (index + 1 < sources.size()) {
-                save_resume(target_path, game_title, static_cast<int>(index) + 1, 0, 0, false);
-            }
+            // No checkpoint here: only the scanner knows a point tar can rejoin, and
+            // the next part may well begin in the middle of a file.
         }
         if (!error.empty() || abort.load(std::memory_order_acquire)) break;
     }

@@ -148,7 +148,9 @@ jobs:
           cd stream-game-installer/src
           work=$(mktemp -d)
           mkdir -p "$work/game" "$work/out" "$work/inst"
-          head -c 48000000 /dev/urandom > "$work/game/big.bin"
+          # Several files, so the parts carry file headers: a resume can only rejoin
+          # at one, and a single huge file would correctly fall back to its start.
+          for i in 1 2 3 4 5 6; do head -c 8000000 /dev/urandom > "$work/game/f$i.bin"; done
           ./pack_game "$work/game" "$work/out" 6 >/dev/null
 
           cat > "$work/slow.py" <<'PY'
@@ -198,7 +200,9 @@ jobs:
           kill $server 2>/dev/null || true
           cat "$work/second.log"
           grep -q 'from the disk copy' "$work/second.log" || { echo "::error::the rerun did not use the disk copy"; exit 1; }
-          cmp "$work/game/big.bin" "$work/inst/big.bin" || { echo "::error::the extracted file differs"; exit 1; }
+          for i in 1 2 3 4 5 6; do
+            cmp "$work/game/f$i.bin" "$work/inst/f$i.bin" || { echo "::error::f$i.bin differs"; exit 1; }
+          done
           test -f "$work/inst/.stream-install.part" && { echo "::error::the part was not cleaned up"; exit 1; }
           echo "resumed from the disk copy and finished byte-identical"
 
