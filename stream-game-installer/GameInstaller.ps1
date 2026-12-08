@@ -78,7 +78,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.14"
+$script:Version = "5.23.15"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -765,11 +765,13 @@ function renderJobs() {
                   : j.error ? j.error : "finished";
     const rate = j.running && j.rate ? " · " + fmt(j.rate) + "/s" : "";
     const fraction = j.total ? " · " + pct + "%" : "";
-    const behind = j.running && j.resume_percent >= 0 && j.total &&
-                   (100 * j.bytes / j.total) - j.resume_percent > 3;
+    const gap = j.running && j.resume_percent >= 0 && j.total
+      ? Math.max(0, (100 * j.bytes / j.total) - j.resume_percent) : 0;
+    // The resume point is the last file header, so it sits still while one large
+    // file streams: say that, or the figure looks stuck.
     const resume = j.running && j.resume_percent >= 0
-      ? `<div class="hint">stopping now resumes at about ${j.resume_percent}%${j.resume_parts ? ` (part ${j.resume_part} of ${j.resume_parts})` : ""}${
-          behind ? " — the file being written spans those parts, and a resume can only start at a file header" : ""}</div>`
+      ? `<div class="hint">if stopped: resumes at about ${j.resume_percent}%${j.resume_parts ? ` (part ${j.resume_part} of ${j.resume_parts})` : ""}${
+          gap > 1 ? `, refetching ${fmt(j.total * gap / 100)} — it only moves when the file being written finishes` : ""}</div>`
       : "";
     return `<div class="job" data-dir="${j.dir}">
       <div class="mono" style="font-size:13px">${j.tag || baseName(j.dir)}</div>
@@ -835,8 +837,8 @@ $("stop").onclick = async () => {
   if (!dir) return;
   const job = jobFor(dir);
   if (job && job.running) {
-    const where = job.resume_percent >= 0
-      ? `Rerunning it resumes at about ${job.resume_percent}% of the download (part ${job.resume_part} of ${job.resume_parts}). A resume can only start at a file header, so one large file restarts from where it began.`
+    const where = job.resume_percent >= 0 && job.total
+      ? `Rerunning it resumes at about ${job.resume_percent}% (part ${job.resume_part} of ${job.resume_parts}), so ${fmt(Math.max(0, job.bytes - job.total * job.resume_percent / 100))} is fetched again. The resume point is the last file header and only moves when the file being written finishes.`
       : "Rerunning it resumes from its last checkpoint.";
     if (!confirm(`Stop the transfer into ${dir}?\n\n${where}`)) return;
   }
