@@ -94,6 +94,7 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 
     <div style="margin-top:16px" class="row">
       <button class="primary" id="go" disabled style="flex:1">Install</button>
+      <button id="verify" disabled>Verify</button>
       <button id="pause" disabled>Pause</button>
       <button id="stop" class="danger" disabled>Stop</button>
     </div>
@@ -218,6 +219,7 @@ function pick(tag) {
 function refreshGo() {
   const ready = !!selected && !!$("dir").value.trim();
   $("go").disabled = !ready;
+  $("verify").disabled = !ready;
   $("go").textContent = !selected ? "Pick a release"
                      : !$("dir").value.trim() ? "Pick a folder"
                      : "Install";
@@ -465,6 +467,19 @@ packFields();
 $("refresh").onclick = load;
 $("browse").onclick = () => browse("dir");
 $("go").onclick = install;
+$("verify").onclick = async () => {
+  if (!selected) return;
+  const body = {tag: selected.tag, manifest: selected.manifest, dir: $("dir").value.trim()};
+  $("state").style.display = "none";
+  const r = await fetch("/api/repair", {method:"POST", headers:{"content-type":"application/json"},
+    body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
+  if (!r.ok) {
+    $("state").style.display = "block";
+    $("state").textContent = r.error || "Could not start the check";
+    return;
+  }
+  await pollJobs();
+};
 $("dir").oninput = () => { refreshGo(); syncInstallButtons(); };
 $("dir").onchange = () => { refreshGo(); updateSpace(); };
 load();

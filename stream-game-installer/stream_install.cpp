@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.25";
+constexpr const char* kVersion = "5.23.26";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -2059,7 +2059,49 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         respond_json({{"ok", true}});
         return;
     }
-    if (path.rfind("/api/jobs", 0) == 0) {
+    if (path == "/api/repair" && method == "POST") {
+        json request;
+        try { request = json::parse(body); } catch (const json::exception&) {
+            respond_json({{"ok", false}, {"error", "bad request"}});
+            return;
+        }
+        const std::string manifest = request.value("manifest", std::string());
+        const std::string dir = request.value("dir", std::string());
+        if (manifest.empty() || dir.empty()) {
+            respond_json({{"ok", false}, {"error", "pick a release and a folder first"}});
+            return;
+        }
+        const pid_t pid = fork();
+        if (pid == 0) {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGQUIT, SIG_DFL);
+            execl("/proc/self/exe", "stream_install", "--repair", manifest.c_str(), dir.c_str(),
+                  static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        if (pid < 0) {
+            respond_json({{"ok", false}, {"error", "cannot start the repair"}});
+            return;
+        }
+        std::cout << "\n  [launcher] verifying " << dir << " and repairing what is missing"
+                  << std::endl;
+        InstallJob& job = state.jobs[dir];
+        job.child = pid;
+        job.observer = -1;
+        job.dir = dir;
+        job.tag = request.value("tag", std::string());
+        job.total = 0;
+        job.rate = 0;
+        job.last_bytes = 0;
+        job.last_sample = std::chrono::steady_clock::now();
+        job.error.clear();
+        job.done = false;
+        job.paused = false;
+        state.last_dir = dir;
+        respond_json({{"ok", true}});
+        return;
+    }
+    if (path == "/api/spool" && method == "POST") {    if (path.rfind("/api/jobs", 0) == 0) {
         discover_jobs(state);
         json list = json::array();
         for (auto& entry : state.jobs) list.push_back(job_snapshot(entry.second, false));
@@ -2858,6 +2900,42 @@ int main(int argc, char* argv[]) {
                 std::cout << "  " << game_title << " is ready to play" << std::endl;
                 return 0;
             }
+            // A handful of wrong files is not a reason to stream the pack: fetch those
+            // members instead, when the pack carries their offsets.
+            if (counts.present > 0 && counts.present < counts.total &&
+                (counts.total - counts.present) <= 100) {
+                bool indexed = true;
+                for (const auto& entry : manifest["structure"]) {
+                    if (!entry.is_object() || !entry.contains("offset") || !entry.contains("part")) {
+                        indexed = false;
+                        break;
+                    }
+                }
+                if (indexed) {
+                    const std::vector<uint64_t> sizes_for_repair = [&] {
+                        std::vector<uint64_t> out;
+                        for (const auto& entry : manifest["archive_parts"]) {
+                            out.push_back(entry.is_object()
+                                              ? entry.value("size_bytes", uint64_t {0})
+                                              : 0);
+                        }
+                        return out;
+                    }();
+                    if (repair_install(curl, target_path, manifest, sources, sizes_for_repair, token)) {
+                        write_install_record(target_path, game_title,
+                                             manifest.value("created_utc", std::string()),
+                                             manifest.value("archive_bytes", uint64_t {0}),
+                                             manifest);
+                        clear_resume(target_path);
+                        if (!manifest.value("next", std::string()).empty()) {
+                            follow_next(manifest, base_url, api_assets, manifest_url, target_path);
+                        }
+                        std::cout << "  " << game_title << " is ready to play" << std::endl;
+                        return 0;
+                    }
+                }
+            }
+
             if (counts.present > 0) {
                 std::cout << "  checked the folder: " << counts.present << " of " << counts.total
                           << " files already there";

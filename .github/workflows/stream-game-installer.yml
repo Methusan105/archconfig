@@ -141,6 +141,42 @@ jobs:
           fi
           echo "install survived the drop and every file matched"
 
+      - name: Test that a repair fetches only the damaged file
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd stream-game-installer/src
+          work=$(mktemp -d)
+          mkdir -p "$work/game/a" "$work/game/b" "$work/out" "$work/inst"
+          head -c 3000000 /dev/urandom > "$work/game/a/one.bin"
+          head -c 2000000 /dev/urandom > "$work/game/b/two.bin"
+          echo note > "$work/game/a/n.txt"
+          ./pack_game "$work/game" "$work/out" 3 >/dev/null
+
+          # the packer records each member's offset, which is what makes this possible
+          python3 - "$work" <<'PY'
+          import json, sys
+          manifest = json.load(open(sys.argv[1] + "/out/game_installer.json"))
+          missing = [s for s in manifest["structure"] if "offset" not in s or "part" not in s]
+          assert not missing, missing[:3]
+          print("offset index present for", len(manifest["structure"]), "entries")
+          PY
+
+          python3 -m http.server 8794 --directory "$work/out" >/dev/null 2>&1 &
+          server=$!
+          sleep 1
+          ./stream_install "http://127.0.0.1:8794/game_installer.json" "$work/inst" >/dev/null 2>&1
+
+          rm "$work/inst/b/two.bin"
+          ./stream_install --repair "http://127.0.0.1:8794/game_installer.json" "$work/inst" > "$work/repair.log" 2>&1 || {
+            kill $server 2>/dev/null || true; cat "$work/repair.log"; echo "::error::repair failed"; exit 1; }
+          kill $server 2>/dev/null || true
+          cat "$work/repair.log"
+          grep -q 'from part' "$work/repair.log" || { echo "::error::the repair did not fetch a member range"; exit 1; }
+          grep -q 'repaired 1 of 1' "$work/repair.log" || { echo "::error::the repair did not report one file"; exit 1; }
+          cmp "$work/game/b/two.bin" "$work/inst/b/two.bin" || { echo "::error::the restored file differs"; exit 1; }
+          echo "one file fetched and restored byte-identical"
+
       - name: Test that the launcher finds a transfer it did not start
         shell: bash
         run: |
