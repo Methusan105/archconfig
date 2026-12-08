@@ -109,7 +109,7 @@ jobs:
                   self.send_header("Accept-Ranges", "bytes")
                   if rng: self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                   self.end_headers()
-                  cut = (not dropped["done"]) and path.endswith(".0000") and start == 0
+                  cut = (not dropped["done"]) and path.endswith(".000") and start == 0
                   sent, limit = 0, (300 * 1024 if cut else end - start + 1)
                   with open(path, "rb") as f:
                       f.seek(start)
