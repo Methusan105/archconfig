@@ -16,6 +16,7 @@
 #include <set>
 #include <mutex>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -40,19 +41,37 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.11";
+constexpr const char* kVersion = "5.23.12";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
 constexpr int kSocketBufferSize = 8 * 1024 * 1024;
 constexpr int kMaxPartRetries = 5;
 
+// What the last checkpoint was, so an interrupt can say where a rerun lands.
+volatile sig_atomic_t g_resume_percent = -1;
+volatile sig_atomic_t g_resume_part = 0;
+volatile sig_atomic_t g_resume_parts = 0;
+
 void on_interrupt(int) {
-    const char message[] =
-        "\n  interrupted - rerun the same command to resume from the last "
-        "checkpoint\n";
-    const ssize_t ignored = write(STDERR_FILENO, message, sizeof message - 1);
-    (void)ignored;
+    char message[192];
+    int length = 0;
+    if (g_resume_percent >= 0) {
+        length = std::snprintf(message, sizeof message,
+                               "\n  interrupted at part %d of %d - rerun the same command to "
+                               "resume from about %d%% of the download (a resume can only start "
+                               "at a file header, so one large file restarts from where it began)\n",
+                               static_cast<int>(g_resume_part), static_cast<int>(g_resume_parts),
+                               static_cast<int>(g_resume_percent));
+    } else {
+        length = std::snprintf(message, sizeof message,
+                               "\n  interrupted - rerun the same command to resume from the last "
+                               "checkpoint\n");
+    }
+    if (length > 0) {
+        const ssize_t ignored = write(STDERR_FILENO, message, static_cast<size_t>(length));
+        (void)ignored;
+    }
     _exit(130);
 }
 
@@ -1361,6 +1380,9 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         const bool running = reap_job(job);
         uint64_t bytes = 0;
         uint64_t published_total = 0;
+        int resume_percent = -1;
+        int resume_part = 0;
+        int resume_parts = 0;
         {
             std::ifstream progress(fs::path(job.dir) / ".stream-install.progress");
             std::string line;
@@ -1369,6 +1391,10 @@ void serve_client(int fd, const std::string& method, const std::string& path,
                     bytes = std::strtoull(line.c_str() + 11, nullptr, 10);
                 } else if (line.rfind("total ", 0) == 0) {
                     published_total = std::strtoull(line.c_str() + 6, nullptr, 10);
+                } else if (line.rfind("resume ", 0) == 0) {
+                    // resume <percent> <part> <parts>: where a rerun would pick up.
+                    std::istringstream fields(line.substr(7));
+                    fields >> resume_percent >> resume_part >> resume_parts;
                 }
             }
         }
@@ -1406,6 +1432,9 @@ void serve_client(int fd, const std::string& method, const std::string& path,
                     {"rate", job.rate},
                     {"part", part + 1},
                     {"parts", parts},
+                    {"resume_percent", resume_percent},
+                    {"resume_part", resume_part},
+                    {"resume_parts", resume_parts},
                     {"done", job.done},
                     {"error", job.error}};
         return out;
@@ -2454,6 +2483,11 @@ int main(int argc, char* argv[]) {
                 if (out) {
                     out << "downloaded " << current << "\n"
                         << "total " << expected_bytes << "\n";
+                    if (g_resume_percent >= 0) {
+                        out << "resume " << static_cast<int>(g_resume_percent) << " "
+                            << static_cast<int>(g_resume_part) << " "
+                            << static_cast<int>(g_resume_parts) << "\n";
+                    }
                 }
             }
 
@@ -2488,6 +2522,11 @@ int main(int argc, char* argv[]) {
     // Checkpoint what tar has certainly consumed, not what has been downloaded:
     // bytes still in the ring or the pipe are not on disk yet, so the recorded
     // offset is deliberately behind and the resumed stream re-syncs forward.
+    std::vector<uint64_t> part_sizes;
+    for (const auto& entry : manifest["archive_parts"]) {
+        part_sizes.push_back(entry.is_object() ? entry.value("size_bytes", uint64_t {0}) : 0);
+    }
+
     std::mutex checkpoint_mutex;
     std::condition_variable checkpoint_wake;
     std::atomic<bool> checkpointing {true};
@@ -2497,8 +2536,20 @@ int main(int argc, char* argv[]) {
             checkpoint_wake.wait_for(lock, std::chrono::seconds(2));
             if (!checkpointing.load(std::memory_order_acquire)) break;
             if (scanner.have()) {
-                save_resume(target_path, game_title,
-                            current_part.load(std::memory_order_relaxed), scanner.last_header());
+                const int part = current_part.load(std::memory_order_relaxed);
+                const uint64_t offset = scanner.last_header();
+                save_resume(target_path, game_title, part, offset);
+                if (expected_bytes > 0) {
+                    uint64_t reached = offset;
+                    for (int i = 0; i < part && i < static_cast<int>(part_sizes.size()); ++i) {
+                        reached += part_sizes[static_cast<size_t>(i)];
+                    }
+                    const int percent = static_cast<int>(
+                        std::min<uint64_t>(100, reached * 100 / expected_bytes));
+                    g_resume_percent = percent;
+                    g_resume_part = part + 1;
+                    g_resume_parts = static_cast<int>(sources.size());
+                }
             }
         }
     });

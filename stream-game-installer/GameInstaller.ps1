@@ -78,7 +78,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.11"
+$script:Version = "5.23.12"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -765,9 +765,16 @@ function renderJobs() {
                   : j.error ? j.error : "finished";
     const rate = j.running && j.rate ? " · " + fmt(j.rate) + "/s" : "";
     const fraction = j.total ? " · " + pct + "%" : "";
+    const behind = j.running && j.resume_percent >= 0 && j.total &&
+                   (100 * j.bytes / j.total) - j.resume_percent > 3;
+    const resume = j.running && j.resume_percent >= 0
+      ? `<div class="hint">stopping now resumes at about ${j.resume_percent}%${j.resume_parts ? ` (part ${j.resume_part} of ${j.resume_parts})` : ""}${
+          behind ? " — the file being written spans those parts, and a resume can only start at a file header" : ""}</div>`
+      : "";
     return `<div class="job" data-dir="${j.dir}">
       <div class="mono" style="font-size:13px">${j.tag || baseName(j.dir)}</div>
       <div class="hint">${state}${fraction}${rate}</div>
+      ${resume}
       <div class="hint" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${j.dir}</div>
       <div class="row">
         ${j.running ? `${capsPause ? `<button data-act="${j.paused ? "resume" : "pause"}" data-dir="${j.dir}">${j.paused ? "Resume" : "Pause"}</button>` : ""}
@@ -794,6 +801,20 @@ function renderJobs() {
   });
 }
 
+// Closing the tab does not stop a transfer, but it does hide the pace of it, so
+// say where a rerun would land before letting the window go.
+window.addEventListener("beforeunload", (e) => {
+  const live = jobs.filter(j => j.running);
+  if (!live.length) return;
+  const worst = live[0];
+  const where = worst.resume_percent >= 0
+    ? ` It would resume at about ${worst.resume_percent}% of the download.`
+    : "";
+  e.preventDefault();
+  e.returnValue = `A transfer is still running.${where}`;
+  return e.returnValue;
+});
+
 async function pollJobs() {
   const r = await fetch("/api/jobs").then(r => r.json()).catch(() => null);
   if (!r) return;
@@ -812,6 +833,13 @@ $("pause").onclick = async () => {
 $("stop").onclick = async () => {
   const dir = $("dir").value.trim();
   if (!dir) return;
+  const job = jobFor(dir);
+  if (job && job.running) {
+    const where = job.resume_percent >= 0
+      ? `Rerunning it resumes at about ${job.resume_percent}% of the download (part ${job.resume_part} of ${job.resume_parts}). A resume can only start at a file header, so one large file restarts from where it began.`
+      : "Rerunning it resumes from its last checkpoint.";
+    if (!confirm(`Stop the transfer into ${dir}?\n\n${where}`)) return;
+  }
   await fetch("/api/stop?dir=" + encodeURIComponent(dir), {method:"POST"});
   pollJobs();
 };
