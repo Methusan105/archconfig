@@ -35,6 +35,9 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#04121c
 button.primary:disabled{opacity:.45;cursor:not-allowed}
 button.danger{color:var(--bad);border-color:var(--bad)}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.job{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px 10px;margin-top:8px}
+.job .row{margin-top:6px}
+.job button{font-size:12px;padding:5px 9px}
 .bar{height:14px;border-radius:99px;background:var(--panel2);overflow:hidden;margin-top:10px;border:1px solid var(--line)}
 .bar>div{height:100%;width:0;background:var(--accent);transition:width .35s ease}
 .bar.live>div{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.16) 0 9px,transparent 9px 18px);
@@ -97,6 +100,10 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 
     <div class="hint" style="margin-top:12px">Progress, speed and ETA are printed by the installer in your terminal. Close this window whenever you like — the transfer keeps its place.</div>
     <div class="state bad" id="state" style="display:none"></div>
+
+    <label style="margin-top:18px">Transfers</label>
+    <div id="jobs"><span class="hint">Nothing running.</span></div>
+    <div class="hint" style="margin-top:8px">Each game streams on its own, so pick another release and install it while the first keeps going.</div>
   </aside>
   <aside style="grid-column:1/-1;position:static">
     <h2>Pack</h2>
@@ -271,60 +278,97 @@ async function install() {
   if (!selected) return;
   const body = {tag: selected.tag, manifest: selected.manifest, dir: $("dir").value.trim(),
                 connections: +$("connections").value, force: $("mode").value === "force"};
-  $("go").disabled = true; $("stop").disabled = false; $("pause").disabled = false;
-  $("pause").textContent = "Pause";
+  $("state").style.display = "none";
   const r = await fetch("/api/install", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
   if (!r.ok) {
     $("state").style.display = "block";
     $("state").textContent = r.error || "Could not start";
-    $("go").disabled = false; $("stop").disabled = true; $("pause").disabled = true;
     return;
   }
-  startPolling();
+  await pollJobs();
 }
 
-function startPolling() {
-  clearInterval(poll);
-  poll = setInterval(async () => {
-    const dir = encodeURIComponent($("dir").value.trim());
-    const s = await fetch("/api/status?dir=" + dir).then(r => r.json()).catch(() => null);
-    if (!s) return;
-    if (s.running) {
-      paused = !!s.paused;
-      $("pause").textContent = paused ? "Resume" : "Pause";
-      $("pause").disabled = false;
-      $("state").style.display = "none";
-      return;
-    }
-    if (s.error) {
-      $("state").style.display = "block";
-      $("state").textContent = s.error;
-    } else {
-      $("state").style.display = "none";
-    }
-    refreshGo();
-    $("stop").disabled = true;
-    $("pause").disabled = true;
-    clearInterval(poll);
-  }, 2000);
+let jobs = [];
+const jobFor = (dir) => jobs.find(j => j.dir === dir) || null;
+let capsPause = true;
+const baseName = (p) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+
+function syncInstallButtons() {
+  const job = jobFor($("dir").value.trim());
+  const live = !!(job && job.running);
+  $("stop").disabled = !live;
+  $("pause").disabled = !live;
+  $("pause").textContent = job && job.paused ? "Resume" : "Pause";
+  if (job && job.error) {
+    $("state").style.display = "block";
+    $("state").textContent = job.error;
+  } else {
+    $("state").style.display = "none";
+  }
 }
 
-let paused = false;
-async function togglePause() {
-  const r = await fetch(paused ? "/api/resume" : "/api/pause", {method:"POST"}).then(r => r.json()).catch(() => null);
+function renderJobs() {
+  const box = $("jobs");
+  if (!jobs.length) { box.innerHTML = '<span class="hint">Nothing running.</span>'; return; }
+  box.innerHTML = jobs.map(j => {
+    const pct = j.total ? Math.min(100, Math.round(100 * j.bytes / j.total)) : 0;
+    const state = j.running ? (j.paused ? "paused" : "streaming")
+                  : j.error ? j.error : "finished";
+    const rate = j.running && j.rate ? " · " + fmt(j.rate) + "/s" : "";
+    const fraction = j.total ? " · " + pct + "%" : "";
+    return `<div class="job" data-dir="${j.dir}">
+      <div class="mono" style="font-size:13px">${j.tag || baseName(j.dir)}</div>
+      <div class="hint">${state}${fraction}${rate}</div>
+      <div class="hint" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${j.dir}</div>
+      <div class="row">
+        ${j.running ? `${capsPause ? `<button data-act="${j.paused ? "resume" : "pause"}" data-dir="${j.dir}">${j.paused ? "Resume" : "Pause"}</button>` : ""}
+        <button class="danger" data-act="stop" data-dir="${j.dir}">Stop</button>` : ""}
+        <button data-act="select" data-dir="${j.dir}">Select</button>
+      </div>
+    </div>`;
+  }).join("");
+  box.querySelectorAll("button").forEach(b => {
+    b.onclick = async () => {
+      const dir = b.dataset.dir;
+      if (b.dataset.act === "select") {
+        $("dir").value = dir;
+        const match = games.find(g => g.tag === (jobFor(dir) || {}).tag);
+        if (match) pick(match.tag);
+        refreshGo();
+        updateSpace();
+        syncInstallButtons();
+        return;
+      }
+      await fetch(`/api/${b.dataset.act}?dir=${encodeURIComponent(dir)}`, {method:"POST"});
+      pollJobs();
+    };
+  });
+}
+
+async function pollJobs() {
+  const r = await fetch("/api/jobs").then(r => r.json()).catch(() => null);
   if (!r) return;
-  paused = !!r.paused;
-  $("pause").textContent = paused ? "Resume" : "Pause";
-  $("state").textContent = paused ? "Paused" : "Installing…";
+  jobs = r.jobs || [];
+  renderJobs();
+  syncInstallButtons();
 }
 
-async function stop() {
-  await fetch("/api/stop", {method:"POST"});
-  $("stop").disabled = true;
-}
+$("pause").onclick = async () => {
+  const dir = $("dir").value.trim();
+  if (!dir) return;
+  const job = jobFor(dir);
+  await fetch(`/api/${job && job.paused ? "resume" : "pause"}?dir=${encodeURIComponent(dir)}`, {method:"POST"});
+  pollJobs();
+};
+$("stop").onclick = async () => {
+  const dir = $("dir").value.trim();
+  if (!dir) return;
+  await fetch("/api/stop?dir=" + encodeURIComponent(dir), {method:"POST"});
+  pollJobs();
+};
 
 fetch("/api/caps").then(r => r.json()).then(c => {
-  if (c.pause === false) { $("pause").style.display = "none"; }
+  if (c.pause === false) { capsPause = false; $("pause").style.display = "none"; renderJobs(); }
   if (c.connections === false) {
     $("connlabel").style.display = "none";
     $("connections").style.display = "none";
@@ -391,11 +435,11 @@ packFields();
 $("refresh").onclick = load;
 $("browse").onclick = () => browse("dir");
 $("go").onclick = install;
-$("stop").onclick = stop;
-$("pause").onclick = togglePause;
-$("dir").oninput = () => { refreshGo(); };
+$("dir").oninput = () => { refreshGo(); syncInstallButtons(); };
 $("dir").onchange = () => { refreshGo(); updateSpace(); };
 load();
+pollJobs();
+setInterval(() => { pollJobs(); }, 2000);
 fetch("/api/home").then(r => r.json()).then(r => { if (r.home && !$("dir").value) $("dir").value = r.home + (navigator.userAgent.includes("Win") ? "\\\\Games" : "/Games"); }).catch(() => {});
 </script>
 </body></html>

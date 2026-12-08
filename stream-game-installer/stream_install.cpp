@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.8";
+constexpr const char* kVersion = "5.23.9";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1030,9 +1030,11 @@ struct PackState {
     bool finished = false;
 };
 
-struct UiState {
+// One transfer per install folder. Keyed by the folder so the page can start a
+// second game while the first is still streaming, and pause or stop only the one
+// it means.
+struct InstallJob {
     pid_t child = -1;
-    PackState pack;
     std::string tag;
     std::string dir;
     uint64_t total = 0;
@@ -1042,6 +1044,12 @@ struct UiState {
     std::string error;
     bool done = false;
     bool paused = false;
+};
+
+struct UiState {
+    std::map<std::string, InstallJob> jobs;
+    std::string last_dir;
+    PackState pack;
 };
 
 uint64_t directory_bytes(const fs::path& root) {
@@ -1311,7 +1319,91 @@ void serve_client(int fd, const std::string& method, const std::string& path,
     auto respond_json = [&](const json& value) { respond(200, "application/json", value.dump()); };
 
     const std::string asked_dir = query_value(path, "dir");
-    const std::string watch_dir = asked_dir.empty() ? state.dir : asked_dir;
+    const std::string watch_dir = asked_dir.empty() ? state.last_dir : asked_dir;
+
+    // A job is running while its child has not been reaped; reaping here keeps the
+    // page's view honest without a background thread.
+    auto reap_job = [](InstallJob& job) {
+        if (job.child <= 0) return false;
+        int status = 0;
+        const pid_t waited = waitpid(job.child, &status, WNOHANG);
+        if (waited == 0) return true;
+        job.child = -1;
+        if (WIFSIGNALED(status)) {
+            job.error = "stopped";
+            std::cout << "  [launcher] stopped the transfer into " << job.dir << std::endl;
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 130) {
+            // The installer turns Ctrl-C into an interrupted exit; say so rather than
+            // calling it a failure.
+            job.error = "interrupted";
+            std::cout << "  [launcher] the transfer into " << job.dir << " was interrupted"
+                      << std::endl;
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 143) {
+            job.error = "stopped";
+            std::cout << "  [launcher] stopped the transfer into " << job.dir << std::endl;
+        } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            job.error = "the installer exited with an error";
+            std::cout << "  [launcher] the installer for " << job.dir << " exited with an error"
+                      << std::endl;
+        } else {
+            job.done = true;
+            std::cout << "  [launcher] install finished into " << job.dir << std::endl;
+        }
+        return false;
+    };
+    auto job_snapshot = [&](InstallJob& job, bool detailed) {
+        const bool running = reap_job(job);
+        uint64_t bytes = 0;
+        uint64_t published_total = 0;
+        {
+            std::ifstream progress(fs::path(job.dir) / ".stream-install.progress");
+            std::string line;
+            while (std::getline(progress, line)) {
+                if (line.rfind("downloaded ", 0) == 0) {
+                    bytes = std::strtoull(line.c_str() + 11, nullptr, 10);
+                } else if (line.rfind("total ", 0) == 0) {
+                    published_total = std::strtoull(line.c_str() + 6, nullptr, 10);
+                }
+            }
+        }
+        if (detailed && bytes == 0 && !job.dir.empty()) bytes = directory_bytes(job.dir);
+        if (published_total > 0) job.total = published_total;
+        int part = 0;
+        int parts = 0;
+        {
+            std::ifstream in(fs::path(job.dir) / ".stream-install.state");
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.rfind("part ", 0) == 0) part = std::atoi(line.c_str() + 5);
+                if (line.rfind("parts ", 0) == 0) parts = std::atoi(line.c_str() + 6);
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - job.last_sample).count();
+        if (running && elapsed > 0.5) {
+            const long long delta = static_cast<long long>(bytes) - static_cast<long long>(job.last_bytes);
+            const double instant = static_cast<double>(delta) / elapsed;
+            // 5 GB/s is not a download, it is a measurement artefact (a resumed tree,
+            // a directory being rewritten). Ignore it rather than print nonsense.
+            if (delta >= 0 && instant < 5e9) {
+                job.rate = job.rate <= 0 ? instant : job.rate * 0.6 + instant * 0.4;
+                job.last_bytes = bytes;
+                job.last_sample = now;
+            }
+        }
+        json out = {{"dir", job.dir},
+                    {"tag", job.tag},
+                    {"paused", job.paused},
+                    {"running", running},
+                    {"bytes", bytes},
+                    {"total", job.total},
+                    {"rate", job.rate},
+                    {"part", part + 1},
+                    {"parts", parts},
+                    {"done", job.done},
+                    {"error", job.error}};
+        return out;
+    };
 
     if (method == "GET" && (path == "/" || path == "/index.html")) {
         respond(200, "text/html; charset=utf-8", kLauncherHtml);
@@ -1372,6 +1464,14 @@ void serve_client(int fd, const std::string& method, const std::string& path,
             respond_json({{"ok", false}, {"error", "pick a release and a folder first"}});
             return;
         }
+        {
+            auto existing = state.jobs.find(dir);
+            if (existing != state.jobs.end() && reap_job(existing->second)) {
+                respond_json({{"ok", false},
+                              {"error", "a transfer into that folder is still running"}});
+                return;
+            }
+        }
 
         std::string text;
         const long status = fetch_text(curl, github_request(manifest, token, false), text);
@@ -1385,6 +1485,11 @@ void serve_client(int fd, const std::string& method, const std::string& path,
 
         const pid_t pid = fork();
         if (pid == 0) {
+            // An ignored SIGINT survives exec, so the child has to take it back or
+            // Ctrl-C in this terminal would leave the transfer running with no way
+            // to stop it from the keyboard.
+            signal(SIGINT, SIG_DFL);
+            signal(SIGQUIT, SIG_DFL);
             // The child keeps the launcher's stdout and stderr, so the installer's
             // own progress line is what the terminal that started the window shows.
             std::string arg_connections = std::to_string(connections);
@@ -1405,34 +1510,46 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         std::cout << "\n  [launcher] installing " << request.value("tag", std::string()) << " into "
                   << dir << "\n  [launcher] the installer's own progress follows below"
                   << std::endl;
-        state.child = pid;
-        state.dir = dir;
-        state.tag = request.value("tag", std::string());
-        state.total = total;
-        state.rate = 0;
+        InstallJob& job = state.jobs[dir];
+        job.child = pid;
+        job.dir = dir;
+        job.tag = request.value("tag", std::string());
+        job.total = total;
+        job.rate = 0;
         // Seed with what is already on disk: on a resumed install the first delta
         // would otherwise be the whole existing tree divided by one second.
-        state.last_bytes = directory_bytes(dir);
-        state.last_sample = std::chrono::steady_clock::now();
-        state.error.clear();
-        state.done = false;
-        state.paused = false;
+        job.last_bytes = directory_bytes(dir);
+        job.last_sample = std::chrono::steady_clock::now();
+        job.error.clear();
+        job.done = false;
+        job.paused = false;
+        state.last_dir = dir;
         respond_json({{"ok", true}});
         return;
     }
+    if (path.rfind("/api/jobs", 0) == 0) {
+        json list = json::array();
+        for (auto& entry : state.jobs) list.push_back(job_snapshot(entry.second, false));
+        respond_json({{"jobs", list}});
+        return;
+    }
     if ((path.rfind("/api/pause", 0) == 0 || path.rfind("/api/resume", 0) == 0) && method == "POST") {
-        const bool pause = path == "/api/pause";
-        if (state.child > 0) {
-            kill(state.child, pause ? SIGSTOP : SIGCONT);
-            state.paused = pause;
+        const bool pause = path.rfind("/api/pause", 0) == 0;
+        auto entry = state.jobs.find(asked_dir.empty() ? state.last_dir : asked_dir);
+        bool paused = false;
+        if (entry != state.jobs.end() && entry->second.child > 0) {
+            kill(entry->second.child, pause ? SIGSTOP : SIGCONT);
+            entry->second.paused = pause;
+            paused = pause;
         }
-        respond_json({{"ok", true}, {"paused", state.paused}});
+        respond_json({{"ok", true}, {"paused", paused}});
         return;
     }
     if (path.rfind("/api/stop", 0) == 0 && method == "POST") {
-        if (state.child > 0) {
-            std::cout << "  [launcher] stopping the installer" << std::endl;
-            kill(state.child, SIGTERM);
+        auto entry = state.jobs.find(asked_dir.empty() ? state.last_dir : asked_dir);
+        if (entry != state.jobs.end() && entry->second.child > 0) {
+            std::cout << "  [launcher] stopping the installer for " << entry->second.dir << std::endl;
+            kill(entry->second.child, SIGTERM);
         }
         respond_json({{"ok", true}});
         return;
@@ -1542,6 +1659,8 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         const std::string tool = sibling_binary("pack_game");
         const pid_t pid = fork();
         if (pid == 0) {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGQUIT, SIG_DFL);
             // Same rule as the installer child: the packer keeps this terminal, so its
             // own header and bar are what the person sees while it works.
             std::vector<char*> argv;
@@ -1606,70 +1725,14 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         return;
     }
     if (path.rfind("/api/status", 0) == 0) {
-        bool running = false;
-        if (state.child > 0) {
-            int status = 0;
-            const pid_t waited = waitpid(state.child, &status, WNOHANG);
-            if (waited == 0) {
-                running = true;
-            } else {
-                state.child = -1;
-                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-                    state.error = "the installer exited with an error";
-                    std::cout << "  [launcher] the installer exited with an error" << std::endl;
-                } else {
-                    state.done = true;
-                    std::cout << "  [launcher] install finished" << std::endl;
-                }
-            }
+        auto entry = state.jobs.find(watch_dir);
+        if (entry == state.jobs.end()) {
+            InstallJob unknown;
+            unknown.dir = watch_dir;
+            respond_json(job_snapshot(unknown, true));
+            return;
         }
-
-        uint64_t bytes = watch_dir.empty() ? 0 : directory_bytes(watch_dir);
-        uint64_t published_total = 0;
-        if (!watch_dir.empty()) {
-            std::ifstream progress(fs::path(watch_dir) / ".stream-install.progress");
-            std::string line;
-            while (std::getline(progress, line)) {
-                if (line.rfind("downloaded ", 0) == 0) {
-                    bytes = std::strtoull(line.c_str() + 11, nullptr, 10);
-                } else if (line.rfind("total ", 0) == 0) {
-                    published_total = std::strtoull(line.c_str() + 6, nullptr, 10);
-                }
-            }
-        }
-        if (published_total > 0) state.total = published_total;
-        const auto now = std::chrono::steady_clock::now();
-        const double elapsed = std::chrono::duration<double>(now - state.last_sample).count();
-        if (running && elapsed > 0.5) {
-            const long long delta = static_cast<long long>(bytes) - static_cast<long long>(state.last_bytes);
-            const double instant = static_cast<double>(delta) / elapsed;
-            // 5 GB/s is not a download, it is a measurement artefact (a resumed tree,
-            // a directory being rewritten). Ignore it rather than print nonsense.
-            if (delta >= 0 && instant < 5e9) {
-                state.rate = state.rate <= 0 ? instant : state.rate * 0.6 + instant * 0.4;
-                state.last_bytes = bytes;
-                state.last_sample = now;
-            }
-        }
-
-        int part = 0;
-        int parts = 0;
-        {
-            std::ifstream in(fs::path(watch_dir) / ".stream-install.state");
-            std::string line;
-            while (std::getline(in, line)) {
-                if (line.rfind("part ", 0) == 0) part = std::atoi(line.c_str() + 5);
-            }
-        }
-        respond_json({{"paused", state.paused},
-                      {"running", running},
-                      {"bytes", bytes},
-                      {"total", state.total},
-                      {"rate", state.rate},
-                      {"part", part + 1},
-                      {"parts", parts},
-                      {"done", state.done},
-                      {"error", state.error}});
+        respond_json(job_snapshot(entry->second, true));
         return;
     }
 
@@ -1707,8 +1770,14 @@ int run_launcher_ui(const std::string& repo, int port) {
     listen(listener, 16);
     port = chosen;
 
+    // Ctrl-C belongs to whatever transfer is streaming: the launcher keeps serving
+    // the page, so cancelling one leaves you free to start another.
+    signal(SIGINT, SIG_IGN);
+
     const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
-    std::cout << "  Stream Game Installer launcher\n  " << url << "\n  Ctrl-C to stop\n" << std::endl;
+    std::cout << "  Stream Game Installer launcher\n  " << url
+              << "\n  Ctrl-C stops a running transfer; Ctrl-\\ or closing this window quits\n"
+              << std::endl;
 
     std::thread opener([url] {
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
