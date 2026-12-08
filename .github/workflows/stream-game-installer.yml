@@ -77,6 +77,8 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd stream-game-installer
+          # makepkg compiles inside ./src, so the binaries under test are there
+          cd src
           ./pack_game --version
           ./stream_install --version
 
