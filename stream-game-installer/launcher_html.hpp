@@ -219,7 +219,9 @@ const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\\\Games\
 
 let mcurrent = "", mtarget = "dir";
 async function browse(target) {
-  mtarget = target || "dir";
+  // Called straight from onclick, the first argument is the click event, not a
+  // field name.
+  mtarget = (typeof target === "string" && target) ? target : "dir";
   // Native chooser when the OS has one; the in-page browser otherwise. The
   // backend says whether a picker actually ran, so cancelling it does not pop a
   // second dialog.
@@ -387,7 +389,7 @@ $("pgo").onclick = startPack;
 $("pstop").onclick = async () => { await fetch("/api/pack/stop", {method:"POST"}); };
 packFields();
 $("refresh").onclick = load;
-$("browse").onclick = browse;
+$("browse").onclick = () => browse("dir");
 $("go").onclick = install;
 $("stop").onclick = stop;
 $("pause").onclick = togglePause;
