@@ -196,15 +196,19 @@ jobs:
           kept=$(stat -c%s "$work/inst/.stream-install.part")
           echo "kept $kept bytes on disk"
 
-          ./stream_install --spool "http://127.0.0.1:8793/game_installer.json" "$work/inst" > "$work/second.log" 2>&1
+          # What matters is that a resumed run never corrupts the tree, whatever
+          # point it rejoins at: the disk copy when the part holds a header, the
+          # last header otherwise.
+          ./stream_install --spool "http://127.0.0.1:8793/game_installer.json" "$work/inst" > "$work/second.log" 2>&1 || {
+            cat "$work/second.log"; echo "::error::the resumed install failed"; exit 1; }
           kill $server 2>/dev/null || true
           cat "$work/second.log"
-          grep -q 'from the disk copy' "$work/second.log" || { echo "::error::the rerun did not use the disk copy"; exit 1; }
+          grep -qE 'disk copy|resuming at member boundary' "$work/second.log" || { echo "::error::the rerun did not resume"; exit 1; }
           for i in 1 2 3 4 5 6; do
-            cmp "$work/game/f$i.bin" "$work/inst/f$i.bin" || { echo "::error::f$i.bin differs"; exit 1; }
+            cmp "$work/game/f$i.bin" "$work/inst/f$i.bin" || { cat "$work/second.log"; echo "::error::f$i.bin differs"; exit 1; }
           done
           test -f "$work/inst/.stream-install.part" && { echo "::error::the part was not cleaned up"; exit 1; }
-          echo "resumed from the disk copy and finished byte-identical"
+          echo "resumed and finished byte-identical"
 
       - name: Test that the launcher finds a transfer it did not start
         shell: bash

@@ -78,7 +78,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.19"
+$script:Version = "5.23.20"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -355,6 +355,71 @@ function Get-EpochSeconds {
     return [int64](($When.ToUniversalTime() - [datetime]::new(1970, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)).TotalSeconds)
 }
 
+function Get-PackPrefix {
+    param($Manifest)
+    $prefix = ""
+    foreach ($entry in @($Manifest.structure)) {
+        if (-not $entry -or -not $entry.relative_path) { return "" }
+        $path = [string]$entry.relative_path
+        $slash = $path.IndexOf('/')
+        if ($slash -le 0) { return "" }
+        $head = $path.Substring(0, $slash)
+        if (-not $prefix) { $prefix = $head }
+        elseif ($prefix -ne $head) { return "" }
+    }
+    return $prefix
+}
+
+# A base packed from one level too high lands inside its own folder; record that so
+# later updates, which usually carry no prefix, are applied inside it too.
+function Set-RootPrefix {
+    param([string]$TargetPath, $Manifest)
+    $recordPath = Join-Path $TargetPath ".stream-install.json"
+    if (-not (Test-Path $recordPath)) { return }
+    try {
+        $record = Get-Content -Raw -Path $recordPath | ConvertFrom-Json
+        if ($record.root_prefix) { return }
+        $prefix = Get-PackPrefix -Manifest $Manifest
+        if (-not $prefix) { return }
+        $record | Add-Member -NotePropertyName root_prefix -NotePropertyValue $prefix -Force
+        $record | ConvertTo-Json | Set-Content -Path $recordPath -Encoding UTF8
+    } catch { }
+}
+
+# Where this payload belongs: inside the folder the game lives in when its own top
+# level names are not in the install root but are inside that folder.
+function Resolve-ExtractTarget {
+    param([string]$TargetPath, $Manifest)
+    if (-not $Manifest.patch) { return $TargetPath }
+    $recordPath = Join-Path $TargetPath ".stream-install.json"
+    if (-not (Test-Path $recordPath)) { return $TargetPath }
+    try {
+        $record = Get-Content -Raw -Path $recordPath | ConvertFrom-Json
+        $root = [string]$record.root_prefix
+        if (-not $root) { return $TargetPath }
+        $candidate = Join-Path $TargetPath $root
+        if (-not (Test-Path -LiteralPath $candidate -PathType Container)) { return $TargetPath }
+        $tops = @{}
+        foreach ($entry in @($Manifest.structure)) {
+            $path = [string]$entry.relative_path
+            $slash = $path.IndexOf('/')
+            if ($slash -gt 0) { $tops[$path.Substring(0, $slash)] = $true }
+        }
+        if ($tops.Count -eq 0) { return $TargetPath }
+        $atRoot = $false
+        $inGame = $true
+        foreach ($name in $tops.Keys) {
+            if (Test-Path -LiteralPath (Join-Path $TargetPath $name)) { $atRoot = $true }
+            if (-not (Test-Path -LiteralPath (Join-Path $candidate $name))) { $inGame = $false }
+        }
+        if (-not $atRoot -and $inGame) {
+            Write-Host ("  this game lives in `"{0}/`" - applying the update there" -f $root)
+            return $candidate
+        }
+    } catch { }
+    return $TargetPath
+}
+
 function Write-InstallRecord {
     param([string]$TargetPath, [string]$GameTitle, [string]$Created, [uint64]$ArchiveBytes,
           [string]$TargetVersion)
@@ -369,8 +434,17 @@ function Write-InstallRecord {
     }
     if ($TargetVersion -and ($applied -notcontains $TargetVersion)) { $applied += $TargetVersion }
 
+    $rootPrefix = ""
+    if (Test-Path $recordPath) {
+        try {
+            $previous = Get-Content -Raw -Path $recordPath | ConvertFrom-Json
+            if ($previous.root_prefix) { $rootPrefix = [string]$previous.root_prefix }
+        } catch { }
+    }
+
     $record = [ordered]@{
         game_title    = $GameTitle
+        root_prefix   = $rootPrefix
         target_version = $TargetVersion
         applied       = $applied
         created_utc   = $Created
@@ -1866,9 +1940,13 @@ function Invoke-StreamInstall {
     Write-Header -Style $style -Title "stream_install $($script:Version)" `
         -Details ("{0}  {1}  {2}  {3}  {4} part(s)" -f $gameTitle, (Format-Bytes $totalExpectedBytes), (Get-Dot $style), $targetPath, $parts.Count)
 
+    $extractInto = Resolve-ExtractTarget -TargetPath $targetPath -Manifest $manifest
+    if ($extractInto -ne $targetPath) {
+        New-Item -ItemType Directory -Force -Path $extractInto | Out-Null
+    }
     $tarPsi = New-Object System.Diagnostics.ProcessStartInfo
     $tarPsi.FileName = $TarPath
-    $tarPsi.Arguments = "-xf - -C `"$targetPath`""
+    $tarPsi.Arguments = "-xf - -C `"$extractInto`""
     $tarPsi.RedirectStandardInput = $true
     $tarPsi.RedirectStandardError = $true
     $tarPsi.UseShellExecute = $false
@@ -2061,6 +2139,7 @@ function Invoke-StreamInstall {
     Write-InstallRecord -TargetPath $targetPath -GameTitle $gameTitle `
         -Created (Format-Timestamp $manifest.created_utc) -ArchiveBytes ([uint64]$manifest.archive_bytes) `
         -TargetVersion ([string]$manifest.target_version)
+    Set-RootPrefix -TargetPath $targetPath -Manifest $manifest
     Clear-ResumePoint -TargetPath $targetPath
 
     $nextSource = Resolve-NextSource -Manifest $manifest -Resolved $resolved

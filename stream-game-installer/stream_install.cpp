@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.19";
+constexpr const char* kVersion = "5.23.20";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -647,6 +647,26 @@ bool apply_removals(const json& manifest, const fs::path& target, size_t& remove
     return true;
 }
 
+// The single top-level folder every path in a manifest shares, or "" when the
+// paths sit at the root or disagree. This is where the game actually lands.
+std::string pack_prefix(const json& manifest) {
+    if (!manifest.contains("structure") || !manifest["structure"].is_array()) return "";
+    std::string prefix;
+    for (const auto& entry : manifest["structure"]) {
+        if (!entry.is_object()) return "";
+        const std::string path = entry.value("relative_path", std::string());
+        const size_t slash = path.find('/');
+        if (slash == std::string::npos || slash == 0) return "";
+        const std::string head = path.substr(0, slash);
+        if (prefix.empty()) {
+            prefix = head;
+        } else if (prefix != head) {
+            return "";
+        }
+    }
+    return prefix;
+}
+
 void write_install_record(const fs::path& target, const std::string& title,
                           const std::string& created, uint64_t archive_bytes,
                           const json& manifest) {
@@ -668,8 +688,20 @@ void write_install_record(const fs::path& target, const std::string& title,
     }
     if (!version.empty() && !known) applied.push_back(version);
 
+    std::string root_prefix;
+    {
+        std::ifstream in(target / ".stream-install.json");
+        if (in) {
+            json previous;
+            try { in >> previous; } catch (const json::exception&) { previous = json::object(); }
+            root_prefix = previous.value("root_prefix", std::string());
+        }
+    }
+    if (root_prefix.empty()) root_prefix = pack_prefix(manifest);
+
     const json record = {
         {"game_title", title},
+        {"root_prefix", root_prefix},
         {"target_version", version},
         {"applied", applied},
         {"created_utc", created},
@@ -1000,6 +1032,86 @@ RangeResult stream_part_parallel(const std::string& url, const std::string& toke
 
 // `--status [DIR]`: what is installed, what is applied, and whether a transfer is
 // in flight or was interrupted — the console answer to "where did it get to?".
+// A pack made from one level too high carries its own "<name>/" tree. Applied to a
+// game that already lives at the root, that leaves a second copy of the game beside
+// the real one, so detect it against the install record and move the files up.
+std::string unnest_payload(const fs::path& target, const json& manifest, const json& record) {
+    const bool debug = std::getenv("SGI_UNNEST_DEBUG") != nullptr;
+    if (debug) {
+        std::cerr << "[unnest] manifest structure="
+                  << (manifest.contains("structure") && manifest["structure"].is_array()
+                          ? static_cast<int>(manifest["structure"].size())
+                          : -1)
+                  << " record structure="
+                  << (record.contains("structure") && record["structure"].is_array()
+                          ? static_cast<int>(record["structure"].size())
+                          : -1)
+                  << std::endl;
+    }
+    if (!manifest.contains("structure") || !manifest["structure"].is_array()) return "";
+    const json& structure = manifest["structure"];
+    if (structure.empty()) return "";
+
+    std::string prefix;
+    for (const auto& entry : structure) {
+        if (!entry.is_object()) return "";
+        const std::string path = entry.value("relative_path", std::string());
+        const size_t slash = path.find('/');
+        if (slash == std::string::npos || slash == 0) return "";
+        const std::string head = path.substr(0, slash);
+        if (prefix.empty()) {
+            prefix = head;
+        } else if (prefix != head) {
+            return "";
+        }
+    }
+    if (prefix.empty()) return "";
+
+    // Only when the existing install does not already sit inside that folder.
+    if (!record.contains("structure") || !record["structure"].is_array() ||
+        record["structure"].empty()) {
+        return "";
+    }
+    for (const auto& entry : record["structure"]) {
+        if (!entry.is_object()) continue;
+        const std::string path = entry.value("relative_path", std::string());
+        if (path.rfind(prefix + "/", 0) == 0 || path == prefix) return "";
+    }
+
+    std::error_code error;
+    const fs::path nested = target / prefix;
+    if (const char* debug = std::getenv("SGI_UNNEST_DEBUG")) {
+        std::cerr << "[unnest] prefix=" << prefix << " record=" << record["structure"].size()
+                  << " dir=" << nested.string() << " isdir=" << fs::is_directory(nested, error)
+                  << std::endl;
+        (void)debug;
+    }
+    if (!fs::is_directory(nested, error) || error) return "";
+
+    uint64_t moved = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             nested, fs::directory_options::skip_permission_denied, error)) {
+        if (error) break;
+        const fs::path relative = fs::relative(entry.path(), nested, error);
+        if (error) break;
+        const fs::path destination = target / relative;
+        std::error_code local;
+        if (entry.is_directory(local)) {
+            fs::create_directories(destination, local);
+            continue;
+        }
+        fs::create_directories(destination.parent_path(), local);
+        fs::rename(entry.path(), destination, local);
+        if (!local) ++moved;
+    }
+    std::error_code cleanup;
+    fs::remove_all(nested, cleanup);
+    if (moved == 0) return "";
+    std::cout << "  the payload carried its own \"" << prefix << "/\" folder - moved " << moved
+              << " entries up into " << target.string() << std::endl;
+    return prefix;
+}
+
 int print_install_status(const fs::path& target) {
     const ui::Style style = ui::detect();
     std::cout << "\n  " << target.string() << "\n";
@@ -2569,6 +2681,43 @@ int main(int argc, char* argv[]) {
                    std::to_string(sources.size()) + " part" + (sources.size() == 1 ? "" : "s") +
                    "  " + ui::dot(style) + "  " + target_path.string());
 
+    // Where the game actually lives. A base packed from one level too high lands in
+    // its own folder, and the updates packed from inside it carry no prefix, so they
+    // have to be applied inside that folder or they pile up beside the game.
+    fs::path extract_into = target_path;
+    if (manifest.value("patch", false)) {
+        json existing = json::object();
+        std::ifstream record_in(target_path / ".stream-install.json");
+        if (record_in) {
+            try { record_in >> existing; } catch (const json::exception&) { existing = json::object(); }
+        }
+        const std::string root = existing.value("root_prefix", std::string());
+        if (!root.empty() && fs::is_directory(target_path / root)) {
+            // Follow the game rather than the payload's shape: if the update's top
+            // level names are not in the install root but are inside the folder the
+            // game lives in, that folder is where they belong.
+            std::set<std::string> tops;
+            if (manifest.contains("structure") && manifest["structure"].is_array()) {
+                for (const auto& entry : manifest["structure"]) {
+                    if (!entry.is_object()) continue;
+                    const std::string path = entry.value("relative_path", std::string());
+                    const size_t slash = path.find('/');
+                    if (slash != std::string::npos && slash > 0) tops.insert(path.substr(0, slash));
+                }
+            }
+            bool at_root = false, in_game = !tops.empty();
+            for (const auto& name : tops) {
+                if (fs::exists(target_path / name)) at_root = true;
+                if (!fs::exists(target_path / root / name)) in_game = false;
+            }
+            if (!at_root && in_game) {
+                extract_into = target_path / root;
+                std::cout << "  this game lives in \"" << root << "/\" - applying the update there"
+                          << std::endl;
+            }
+        }
+    }
+
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) == -1) fail(std::string("pipe2 failed: ") + std::strerror(errno));
     fcntl(pipefd[1], F_SETPIPE_SZ, 1048576);
@@ -2584,7 +2733,7 @@ int main(int argc, char* argv[]) {
         // then keeps them truncated while reporting success. Rerunning an
         // install is meant to repair it.
         execlp("tar", "tar", "-xf", "-", "-b", "512", "--no-same-owner",
-               "--no-same-permissions", "--overwrite", "-C", target_path.c_str(),
+               "--no-same-permissions", "--overwrite", "-C", extract_into.c_str(),
                static_cast<char*>(nullptr));
         std::perror("cannot run tar");
         _exit(127);
@@ -3024,6 +3173,15 @@ int main(int argc, char* argv[]) {
     if (removed_count > 0) {
         std::cout << "  removed " << removed_count << " file"
                   << (removed_count == 1 ? "" : "s") << " the update dropped" << std::endl;
+    }
+
+    {
+        json existing = json::object();
+        std::ifstream record_in(target_path / ".stream-install.json");
+        if (record_in) {
+            try { record_in >> existing; } catch (const json::exception&) { existing = json::object(); }
+        }
+        unnest_payload(target_path, manifest, existing);
     }
 
     write_install_record(target_path, game_title, manifest.value("created_utc", std::string()),
