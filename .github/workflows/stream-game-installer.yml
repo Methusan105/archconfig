@@ -158,8 +158,13 @@ jobs:
           else
             repo-add "$work/methurepos.db.tar.gz" "$work"/packages/*.pkg.tar.zst
           fi
-          cp -fL "$work/methurepos.db.tar.gz" "$work/methurepos.db"
-          [ -f "$work/methurepos.files.tar.gz" ] && cp -fL "$work/methurepos.files.tar.gz" "$work/methurepos.files" || true
+          # the downloaded copies can already be the same inode, so replace rather
+          # than overwrite in place
+          rm -f "$work/methurepos.db" "$work/methurepos.files"
+          cp "$work/methurepos.db.tar.gz" "$work/methurepos.db"
+          if [ -f "$work/methurepos.files.tar.gz" ]; then
+            cp "$work/methurepos.files.tar.gz" "$work/methurepos.files"
+          fi
           gh release upload mr "$work"/packages/*.pkg.tar.zst \
             "$work/methurepos.db" "$work/methurepos.db.tar.gz" \
             "$work/methurepos.files" "$work/methurepos.files.tar.gz" \
