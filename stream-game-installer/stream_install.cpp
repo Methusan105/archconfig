@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.23";
+constexpr const char* kVersion = "5.23.24";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -2633,9 +2633,28 @@ int main(int argc, char* argv[]) {
             }
             if (counts.present > 0) {
                 std::cout << "  checked the folder: " << counts.present << " of " << counts.total
-                          << " files already there, "
-                          << ui::bytes(static_cast<double>(counts.missing_bytes)) << " to fetch"
-                          << std::endl;
+                          << " files already there";
+                if (counts.missing_bytes > 0) {
+                    std::cout << ", " << ui::bytes(static_cast<double>(counts.missing_bytes))
+                              << " missing";
+                }
+                std::cout << std::endl;
+
+                // A split-tar pack streams whole, so a near-complete folder cannot fetch
+                // just the gaps. Treat it as installed rather than dragging 158 GB again,
+                // and say which files are short.
+                const uint64_t near_complete =
+                    counts.total >= 20 && counts.present * 100 >= counts.total * 99;
+                if (near_complete && !manifest.value("next", std::string()).empty()) {
+                    std::cout << "  " << (counts.total - counts.present)
+                              << " file(s) short of the base pack; carrying on to the updates "
+                              << "instead of streaming it again" << std::endl;
+                    write_install_record(target_path, game_title,
+                                         manifest.value("created_utc", std::string()),
+                                         manifest.value("archive_bytes", uint64_t {0}), manifest);
+                    clear_resume(target_path);
+                    follow_next(manifest, base_url, api_assets, manifest_url, target_path);
+                }
             }
         }
 
