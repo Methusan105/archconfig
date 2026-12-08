@@ -98,6 +98,53 @@ button.danger{color:var(--bad);border-color:var(--bad)}
     <div class="hint" style="margin-top:12px">Progress, speed and ETA are printed by the installer in your terminal. Close this window whenever you like — the transfer keeps its place.</div>
     <div class="state bad" id="state" style="display:none"></div>
   </aside>
+  <aside style="grid-column:1/-1;position:static">
+    <h2>Pack</h2>
+    <div class="row" style="gap:14px;align-items:flex-end;flex-wrap:wrap">
+      <div style="flex:2;min-width:240px">
+        <label for="pkind">What to pack</label>
+        <select id="pkind">
+          <option value="game">A game folder — split tar parts plus manifest</option>
+          <option value="update">An update — only what is in this folder</option>
+          <option value="batch">Every update folder under one parent, in order</option>
+        </select>
+      </div>
+      <div style="flex:0 0 150px">
+        <label for="psize" id="psizelabel">Part size (MB)</label>
+        <input type="text" id="psize" value="2000" autocomplete="off">
+      </div>
+    </div>
+
+    <label id="psourcelabel">Game folder</label>
+    <div class="row">
+      <input type="text" id="psource" placeholder="/home/you/Games/Some Game" autocomplete="off">
+      <button id="pbrowse-src">Browse</button>
+    </div>
+
+    <div id="poutrow">
+      <label>Output folder</label>
+      <div class="row">
+        <input type="text" id="pout" placeholder="/home/you/packed" autocomplete="off">
+        <button id="pbrowse-out">Browse</button>
+      </div>
+    </div>
+
+    <div id="pupdaterows" style="display:none">
+      <label>Version this update brings</label>
+      <input type="text" id="pversion" placeholder="v498.593" autocomplete="off">
+      <label>File listing paths to delete on install (optional)</label>
+      <input type="text" id="premoved" placeholder="/home/you/FH6/v498.593/removed.txt" autocomplete="off">
+    </div>
+
+    <label id="plinklabel">Manifest this pack follows (optional — lets the chain find it)</label>
+    <input type="text" id="plink" placeholder="https://github.com/…/updatev498.592.json or a local path" autocomplete="off">
+
+    <div style="margin-top:16px" class="row">
+      <button class="primary" id="pgo" style="flex:1">Pack</button>
+      <button id="pstop" class="danger" disabled>Stop</button>
+    </div>
+    <div class="hint" id="pstate" style="margin-top:12px">The packer prints its header, bar and file counts in your terminal.</div>
+  </aside>
 </main>
 <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);align-items:center;justify-content:center;z-index:9">
   <div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(560px,92vw);max-height:80vh;display:flex;flex-direction:column">
@@ -170,8 +217,9 @@ function refreshGo() {
 }
 const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\\\Games\\\\" : (window.HOME_HINT || "~/Games/")) + name.replace(/[\\/:*?"<>|]/g, "");
 
-let mcurrent = "";
-async function browse() {
+let mcurrent = "", mtarget = "dir";
+async function browse(target) {
+  mtarget = target || "dir";
   // Native chooser when the OS has one; the in-page browser otherwise. The
   // backend says whether a picker actually ran, so cancelling it does not pop a
   // second dialog.
@@ -179,10 +227,10 @@ async function browse() {
   const r = await fetch("/api/pick-folder", {method:"POST"}).then(r => r.json()).catch(() => ({}));
 
   if (r.available) {
-    if (r.path) { $("dir").value = r.path; updateSpace(); }
+    if (r.path) { $(mtarget).value = r.path; if (mtarget === "dir") updateSpace(); }
     return;
   }
-  await openDir($("dir").value.trim() || "");
+  await openDir($(mtarget).value.trim() || $("dir").value.trim() || "");
   $("modal").style.display = "flex";
 }
 async function openDir(p) {
@@ -199,7 +247,11 @@ async function openDir(p) {
 }
 $("mup").onclick = () => openDir(mcurrent.replace(/[\\/][^\\/]*$/, "") || "/");
 $("mclose").onclick = () => { $("modal").style.display = "none"; };
-$("muse").onclick = () => { $("dir").value = mcurrent; $("modal").style.display = "none"; updateSpace(); };
+$("muse").onclick = () => {
+  $(mtarget).value = mcurrent;
+  $("modal").style.display = "none";
+  if (mtarget === "dir") updateSpace();
+};
 
 async function updateSpace() {
   const dir = $("dir").value.trim();
@@ -272,7 +324,63 @@ fetch("/api/caps").then(r => r.json()).then(c => {
   }
 }).catch(() => {});
 
+function packFields() {
+  const kind = $("pkind").value;
+  $("poutrow").style.display = kind === "batch" ? "none" : "";
+  $("pupdaterows").style.display = kind === "update" ? "" : "none";
+  $("psizelabel").textContent = kind === "batch" ? "Part size (MB, fixed 2000)" : "Part size (MB)";
+  $("psize").disabled = kind === "batch";
+  $("psourcelabel").textContent = kind === "batch"
+    ? "Parent folder holding one subfolder per update"
+    : kind === "update" ? "Folder with the changed files" : "Game folder";
+  $("plinklabel").textContent = kind === "game"
+    ? "Ignored for a new game — a base manifest starts its own chain"
+    : "Manifest this pack follows (optional — lets the chain find it)";
+}
+
+let packTimer = null;
+async function startPack() {
+  const kind = $("pkind").value;
+  const body = {kind: kind, source: $("psource").value.trim(), output: $("pout").value.trim(),
+                part_mb: parseInt($("psize").value || "2000", 10),
+                version: $("pversion").value.trim(), removed: $("premoved").value.trim(),
+                link: $("plink").value.trim()};
+  $("pgo").disabled = true;
+  $("pstate").className = "hint";
+  $("pstate").textContent = "Starting the packer…";
+  const r = await fetch("/api/pack", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
+  if (!r.ok) {
+    $("pstate").className = "state bad";
+    $("pstate").textContent = r.error || "Could not start the packer";
+    $("pgo").disabled = false;
+    return;
+  }
+  $("pstop").disabled = false;
+  $("pstate").textContent = "Packing — its progress is in your terminal.";
+  clearInterval(packTimer);
+  packTimer = setInterval(async () => {
+    const s = await fetch("/api/pack/status").then(r => r.json()).catch(() => null);
+    if (!s || s.running) return;
+    clearInterval(packTimer);
+    $("pgo").disabled = false;
+    $("pstop").disabled = true;
+    if (s.exit === 0) {
+      $("pstate").className = "hint";
+      $("pstate").textContent = "Packed into " + s.output;
+    } else {
+      $("pstate").className = "state bad";
+      $("pstate").textContent = s.error || "The packer stopped with an error";
+    }
+  }, 1500);
+}
+
 $("search").oninput = (e) => render(e.target.value);
+$("pkind").onchange = packFields;
+$("pbrowse-src").onclick = () => browse("psource");
+$("pbrowse-out").onclick = () => browse("pout");
+$("pgo").onclick = startPack;
+$("pstop").onclick = async () => { await fetch("/api/pack/stop", {method:"POST"}); };
+packFields();
 $("refresh").onclick = load;
 $("browse").onclick = browse;
 $("go").onclick = install;

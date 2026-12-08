@@ -64,6 +64,7 @@ param(
     [string]$RemovedList,
     [string]$Link,
     [string]$Requires,
+    [string]$BatchParent,
     [string]$TarPath = "tar.exe",
     [int]$Port = 8477,
     [string]$Repo = "Methusan105/Games-and-Programs"
@@ -77,7 +78,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.5"
+$script:Version = "5.23.6"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -546,6 +547,53 @@ button.danger{color:var(--bad);border-color:var(--bad)}
     <div class="hint" style="margin-top:12px">Progress, speed and ETA are printed by the installer in your terminal. Close this window whenever you like — the transfer keeps its place.</div>
     <div class="state bad" id="state" style="display:none"></div>
   </aside>
+  <aside style="grid-column:1/-1;position:static">
+    <h2>Pack</h2>
+    <div class="row" style="gap:14px;align-items:flex-end;flex-wrap:wrap">
+      <div style="flex:2;min-width:240px">
+        <label for="pkind">What to pack</label>
+        <select id="pkind">
+          <option value="game">A game folder — split tar parts plus manifest</option>
+          <option value="update">An update — only what is in this folder</option>
+          <option value="batch">Every update folder under one parent, in order</option>
+        </select>
+      </div>
+      <div style="flex:0 0 150px">
+        <label for="psize" id="psizelabel">Part size (MB)</label>
+        <input type="text" id="psize" value="2000" autocomplete="off">
+      </div>
+    </div>
+
+    <label id="psourcelabel">Game folder</label>
+    <div class="row">
+      <input type="text" id="psource" placeholder="/home/you/Games/Some Game" autocomplete="off">
+      <button id="pbrowse-src">Browse</button>
+    </div>
+
+    <div id="poutrow">
+      <label>Output folder</label>
+      <div class="row">
+        <input type="text" id="pout" placeholder="/home/you/packed" autocomplete="off">
+        <button id="pbrowse-out">Browse</button>
+      </div>
+    </div>
+
+    <div id="pupdaterows" style="display:none">
+      <label>Version this update brings</label>
+      <input type="text" id="pversion" placeholder="v498.593" autocomplete="off">
+      <label>File listing paths to delete on install (optional)</label>
+      <input type="text" id="premoved" placeholder="/home/you/FH6/v498.593/removed.txt" autocomplete="off">
+    </div>
+
+    <label id="plinklabel">Manifest this pack follows (optional — lets the chain find it)</label>
+    <input type="text" id="plink" placeholder="https://github.com/…/updatev498.592.json or a local path" autocomplete="off">
+
+    <div style="margin-top:16px" class="row">
+      <button class="primary" id="pgo" style="flex:1">Pack</button>
+      <button id="pstop" class="danger" disabled>Stop</button>
+    </div>
+    <div class="hint" id="pstate" style="margin-top:12px">The packer prints its header, bar and file counts in your terminal.</div>
+  </aside>
 </main>
 <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);align-items:center;justify-content:center;z-index:9">
   <div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(560px,92vw);max-height:80vh;display:flex;flex-direction:column">
@@ -616,10 +664,11 @@ function refreshGo() {
                      : !$("dir").value.trim() ? "Pick a folder"
                      : "Install";
 }
-const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\Games\\" : (window.HOME_HINT || "~/Games/")) + name.replace(/[\/:*?"<>|]/g, "");
+const suggested = (name) => (navigator.userAgent.includes("Win") ? "C:\\Games\\" : (window.HOME_HINT || "~/Games/")) + name.replace(/[\\/:*?"<>|]/g, "");
 
-let mcurrent = "";
-async function browse() {
+let mcurrent = "", mtarget = "dir";
+async function browse(target) {
+  mtarget = target || "dir";
   // Native chooser when the OS has one; the in-page browser otherwise. The
   // backend says whether a picker actually ran, so cancelling it does not pop a
   // second dialog.
@@ -627,10 +676,10 @@ async function browse() {
   const r = await fetch("/api/pick-folder", {method:"POST"}).then(r => r.json()).catch(() => ({}));
 
   if (r.available) {
-    if (r.path) { $("dir").value = r.path; updateSpace(); }
+    if (r.path) { $(mtarget).value = r.path; if (mtarget === "dir") updateSpace(); }
     return;
   }
-  await openDir($("dir").value.trim() || "");
+  await openDir($(mtarget).value.trim() || $("dir").value.trim() || "");
   $("modal").style.display = "flex";
 }
 async function openDir(p) {
@@ -643,11 +692,15 @@ async function openDir(p) {
     ? r.dirs.map(d => `<div class="row-item" data-d="${d}" style="padding:9px 16px;cursor:pointer;border-bottom:1px solid var(--line)">${d}</div>`).join("")
     : '<div class="hint" style="padding:14px 16px">No subfolders — you can use this one.</div>';
   document.querySelectorAll("#mlist .row-item").forEach(el =>
-    el.onclick = () => openDir(mcurrent.replace(/[\/]$/, "") + "/" + el.dataset.d));
+    el.onclick = () => openDir(mcurrent.replace(/[\\/]$/, "") + "/" + el.dataset.d));
 }
-$("mup").onclick = () => openDir(mcurrent.replace(/[\/][^\/]*$/, "") || "/");
+$("mup").onclick = () => openDir(mcurrent.replace(/[\\/][^\\/]*$/, "") || "/");
 $("mclose").onclick = () => { $("modal").style.display = "none"; };
-$("muse").onclick = () => { $("dir").value = mcurrent; $("modal").style.display = "none"; updateSpace(); };
+$("muse").onclick = () => {
+  $(mtarget).value = mcurrent;
+  $("modal").style.display = "none";
+  if (mtarget === "dir") updateSpace();
+};
 
 async function updateSpace() {
   const dir = $("dir").value.trim();
@@ -720,7 +773,63 @@ fetch("/api/caps").then(r => r.json()).then(c => {
   }
 }).catch(() => {});
 
+function packFields() {
+  const kind = $("pkind").value;
+  $("poutrow").style.display = kind === "batch" ? "none" : "";
+  $("pupdaterows").style.display = kind === "update" ? "" : "none";
+  $("psizelabel").textContent = kind === "batch" ? "Part size (MB, fixed 2000)" : "Part size (MB)";
+  $("psize").disabled = kind === "batch";
+  $("psourcelabel").textContent = kind === "batch"
+    ? "Parent folder holding one subfolder per update"
+    : kind === "update" ? "Folder with the changed files" : "Game folder";
+  $("plinklabel").textContent = kind === "game"
+    ? "Ignored for a new game — a base manifest starts its own chain"
+    : "Manifest this pack follows (optional — lets the chain find it)";
+}
+
+let packTimer = null;
+async function startPack() {
+  const kind = $("pkind").value;
+  const body = {kind: kind, source: $("psource").value.trim(), output: $("pout").value.trim(),
+                part_mb: parseInt($("psize").value || "2000", 10),
+                version: $("pversion").value.trim(), removed: $("premoved").value.trim(),
+                link: $("plink").value.trim()};
+  $("pgo").disabled = true;
+  $("pstate").className = "hint";
+  $("pstate").textContent = "Starting the packer…";
+  const r = await fetch("/api/pack", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}).then(r => r.json()).catch(() => ({}));
+  if (!r.ok) {
+    $("pstate").className = "state bad";
+    $("pstate").textContent = r.error || "Could not start the packer";
+    $("pgo").disabled = false;
+    return;
+  }
+  $("pstop").disabled = false;
+  $("pstate").textContent = "Packing — its progress is in your terminal.";
+  clearInterval(packTimer);
+  packTimer = setInterval(async () => {
+    const s = await fetch("/api/pack/status").then(r => r.json()).catch(() => null);
+    if (!s || s.running) return;
+    clearInterval(packTimer);
+    $("pgo").disabled = false;
+    $("pstop").disabled = true;
+    if (s.exit === 0) {
+      $("pstate").className = "hint";
+      $("pstate").textContent = "Packed into " + s.output;
+    } else {
+      $("pstate").className = "state bad";
+      $("pstate").textContent = s.error || "The packer stopped with an error";
+    }
+  }, 1500);
+}
+
 $("search").oninput = (e) => render(e.target.value);
+$("pkind").onchange = packFields;
+$("pbrowse-src").onclick = () => browse("psource");
+$("pbrowse-out").onclick = () => browse("pout");
+$("pgo").onclick = startPack;
+$("pstop").onclick = async () => { await fetch("/api/pack/stop", {method:"POST"}); };
+packFields();
 $("refresh").onclick = load;
 $("browse").onclick = browse;
 $("go").onclick = install;
@@ -732,7 +841,6 @@ load();
 fetch("/api/home").then(r => r.json()).then(r => { if (r.home && !$("dir").value) $("dir").value = r.home + (navigator.userAgent.includes("Win") ? "\\Games" : "/Games"); }).catch(() => {});
 </script>
 </body></html>
-
 '@
 
 function Invoke-LauncherUi {
@@ -750,6 +858,7 @@ function Invoke-LauncherUi {
 
     $state = @{ Child = $null; Dir = ""; Total = [uint64]0; Rate = 0.0; Last = [uint64]0
                 LastAt = Get-Date; Error = ""; Done = $false }
+    $packState = @{ Proc = $null; Kind = ""; Output = ""; Error = ""; Exit = 0; Finished = $false }
 
     function Send-Response {
         param($Stream, [int]$Code, [string]$Type, [string]$Body)
@@ -916,6 +1025,77 @@ function Invoke-LauncherUi {
                     Send-Json -Stream $stream -Value @{ ok = $true }
                 }
             }
+            elseif ($path -eq "/api/pack" -and $method -eq "POST") {
+                $request_json = $body | ConvertFrom-Json
+                $kind = [string]$request_json.kind
+                if (-not $kind) { $kind = "game" }
+                $source = [string]$request_json.source
+                $output = [string]$request_json.output
+                $version = [string]$request_json.version
+                $removed = [string]$request_json.removed
+                $link = [string]$request_json.link
+                $partMb = 2000
+                if ($request_json.part_mb) { $partMb = [int]$request_json.part_mb }
+                if (-not $source) {
+                    Send-Json -Stream $stream -Value @{ ok = $false; error = "choose the folder to pack" }
+                }
+                elseif ($kind -ne "batch" -and -not $output) {
+                    Send-Json -Stream $stream -Value @{ ok = $false; error = "choose where the parts should go" }
+                }
+                elseif (-not (Test-Path -LiteralPath $source -PathType Container)) {
+                    Send-Json -Stream $stream -Value @{ ok = $false; error = "$source is not a folder" }
+                }
+                elseif ($packState.Proc -and -not $packState.Proc.HasExited) {
+                    Send-Json -Stream $stream -Value @{ ok = $false; error = "a pack is still running" }
+                }
+                else {
+                    $host_exe = (Get-Process -Id $PID).Path
+                    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-Mode", "pack")
+                    if ($kind -eq "batch") {
+                        $argList += @("-BatchParent", $source)
+                        $packOutput = Join-Path $source "packed"
+                    }
+                    else {
+                        $argList += @("-GameDir", $source, "-OutputDir", $output, "-PartSizeMb", "$partMb")
+                        $packOutput = $output
+                        if ($kind -eq "update") {
+                            $argList += @("-Payload")
+                            if ($version) { $argList += @("-TargetVersion", $version) }
+                            if ($removed) { $argList += @("-RemovedList", $removed) }
+                        }
+                    }
+                    if ($link) { $argList += @("-Link", $link) }
+                    $proc = Start-Process -FilePath $host_exe -PassThru -NoNewWindow -ArgumentList $argList
+                    $packState.Proc = $proc
+                    $packState.Kind = $kind
+                    $packState.Output = $packOutput
+                    $packState.Error = ""
+                    $packState.Finished = $false
+                    Write-Host ("  [launcher] " + ($argList -join " "))
+                    Send-Json -Stream $stream -Value @{ ok = $true }
+                }
+            }
+            elseif ($path -eq "/api/pack/status") {
+                $running = $false
+                if ($packState.Proc) {
+                    if ($packState.Proc.HasExited) {
+                        $packState.Exit = $packState.Proc.ExitCode
+                        $packState.Finished = $true
+                        if ($packState.Exit -ne 0) { $packState.Error = "the packer exited with an error" }
+                        $packState.Proc = $null
+                    }
+                    else { $running = $true }
+                }
+                Send-Json -Stream $stream -Value @{ running = $running; finished = $packState.Finished
+                    exit = $packState.Exit; kind = $packState.Kind; output = $packState.Output
+                    error = $packState.Error }
+            }
+            elseif ($path -eq "/api/pack/stop" -and $method -eq "POST") {
+                if ($packState.Proc -and -not $packState.Proc.HasExited) {
+                    Stop-Process -Id $packState.Proc.Id -Force -ErrorAction SilentlyContinue
+                }
+                Send-Json -Stream $stream -Value @{ ok = $true }
+            }
             elseif ($path -eq "/api/status") {
                 $running = $false
                 if ($state.Child) {
@@ -1073,12 +1253,53 @@ function Get-ReleaseAssets {
 
 # ------------------------- Mode: pack -------------------------
 
+function Invoke-PackBatch {
+    param([string]$Parent, [string]$Link)
+
+    if (-not $Parent) { $Parent = Read-Host "Folder holding one subfolder per update" }
+    if (-not (Test-Path -LiteralPath $Parent -PathType Container)) {
+        Write-Error "Batch folder not found: $Parent"
+        exit 1
+    }
+    $updates = @(Get-ChildItem -LiteralPath $Parent -Directory | Sort-Object {
+            $name = $_.Name.TrimStart('v', 'V')
+            try { [version]$name } catch { [version]"0.0.0" }
+        })
+    if ($updates.Count -eq 0) { Write-Error "No update subfolders in $Parent"; exit 1 }
+
+    $previous = $Link
+    foreach ($folder in $updates) {
+        $version = $folder.Name
+        $output = Join-Path (Join-Path $Parent "packed") $version
+        New-Item -ItemType Directory -Force -Path $output | Out-Null
+        $arguments = @{
+            GameDir       = $folder.FullName
+            OutputDir     = $output
+            PartSizeMb    = 2000
+            Payload       = $true
+            TargetVersion = $version
+        }
+        $removals = Join-Path $folder.FullName "removed.txt"
+        if (Test-Path -LiteralPath $removals) { $arguments.RemovedList = $removals }
+        if ($previous) { $arguments.Link = $previous }
+        Invoke-PackGame @arguments
+        $safe = $version -replace '[^A-Za-z0-9._-]', ''
+        if (-not $safe) { $safe = "update" }
+        $previous = Join-Path $output ("update{0}.json" -f $safe)
+    }
+}
+
 function Invoke-PackGame {
     param(
         [string]$GameDir,
         [string]$OutputDir,
         [int]$PartSizeMb = 2000,
-        [string]$UpdateFrom
+        [string]$UpdateFrom,
+        [switch]$Payload,
+        [string]$TargetVersion,
+        [string]$RemovedList,
+        [string]$Requires,
+        [string]$Link
     )
 
     $style = Get-Style
@@ -1838,7 +2059,14 @@ function Invoke-SpeedTest {
 # ------------------------- Dispatch -------------------------
 
 switch ($Mode) {
-    "pack" { Invoke-PackGame -GameDir $GameDir -OutputDir $OutputDir -PartSizeMb $PartSizeMb -UpdateFrom $UpdateFrom }
+    "pack" {
+        if ($BatchParent) {
+            Invoke-PackBatch -Parent $BatchParent -Link $Link
+        } else {
+            Invoke-PackGame -GameDir $GameDir -OutputDir $OutputDir -PartSizeMb $PartSizeMb -UpdateFrom $UpdateFrom `
+                -Payload:$Payload -TargetVersion $TargetVersion -RemovedList $RemovedList -Requires $Requires -Link $Link
+        }
+    }
     "install" { Invoke-StreamInstall -InputSource $InputSource -InstallDir $InstallDir }
     "speedtest" { Invoke-SpeedTest -InputSource $InputSource }
     "check" { Invoke-UpdateCheck -InputSource $InputSource -InstallDir $InstallDir }

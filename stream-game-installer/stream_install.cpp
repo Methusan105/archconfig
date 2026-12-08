@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.5";
+constexpr const char* kVersion = "5.23.6";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1019,9 +1019,20 @@ int print_install_status(const fs::path& target) {
 // endpoints and owns the installer child.
 
 constexpr int kDefaultUiPort = 8477;
+constexpr int kDefaultPartSizeMb = 2000;
+
+struct PackState {
+    pid_t child = -1;
+    std::string kind;
+    std::string output;
+    std::string error;
+    int exit_code = 0;
+    bool finished = false;
+};
 
 struct UiState {
     pid_t child = -1;
+    PackState pack;
     std::string tag;
     std::string dir;
     uint64_t total = 0;
@@ -1263,6 +1274,19 @@ json pick_folder(const std::string& home) {
     return {{"available", false}, {"path", ""}};
 }
 
+// The packer installs beside the launcher, so prefer that copy and let PATH answer
+// for a source tree.
+std::string sibling_binary(const std::string& name) {
+    std::error_code error;
+    const fs::path self = fs::read_symlink("/proc/self/exe", error);
+    if (!error) {
+        const fs::path candidate = self.parent_path() / name;
+        std::error_code missing;
+        if (fs::exists(candidate, missing) && !missing) return candidate.string();
+    }
+    return name;
+}
+
 void serve_client(int fd, const std::string& method, const std::string& path,
                   const std::string& body, CURL* curl, const std::string& repo,
                   const std::string& token, UiState& state) {
@@ -1437,6 +1461,144 @@ void serve_client(int fd, const std::string& method, const std::string& path,
             for (size_t i = start; i < parts.size(); ++i) lines.push_back(parts[i]);
         }
         respond_json({{"lines", lines}});
+        return;
+    }
+    if (path == "/api/pack" && method == "POST") {
+        json request;
+        try { request = json::parse(body); } catch (const json::exception&) {
+            respond_json({{"ok", false}, {"error", "bad request"}});
+            return;
+        }
+        const std::string kind = request.value("kind", std::string("game"));
+        const std::string source = request.value("source", std::string());
+        const std::string output = request.value("output", std::string());
+        const std::string version = request.value("version", std::string());
+        const std::string removed = request.value("removed", std::string());
+        const std::string link = request.value("link", std::string());
+        int part_mb = request.value("part_mb", kDefaultPartSizeMb);
+        if (part_mb <= 0) part_mb = kDefaultPartSizeMb;
+
+        if (source.empty()) {
+            respond_json({{"ok", false}, {"error", "choose the folder to pack"}});
+            return;
+        }
+        if (kind != "batch" && output.empty()) {
+            respond_json({{"ok", false}, {"error", "choose where the parts should go"}});
+            return;
+        }
+        std::error_code missing;
+        if (!fs::is_directory(fs::path(source), missing) || missing) {
+            respond_json({{"ok", false}, {"error", source + " is not a folder"}});
+            return;
+        }
+        if (!removed.empty() && !fs::exists(fs::path(removed))) {
+            respond_json({{"ok", false}, {"error", removed + " does not exist"}});
+            return;
+        }
+        if (state.pack.child > 0 && !state.pack.finished) {
+            int status = 0;
+            if (waitpid(state.pack.child, &status, WNOHANG) == 0) {
+                respond_json({{"ok", false}, {"error", "a pack is still running"}});
+                return;
+            }
+            state.pack.child = -1;
+        }
+
+        std::vector<std::string> arguments;
+        if (kind == "update") {
+            arguments.push_back("--payload");
+            if (!version.empty()) {
+                arguments.push_back("--target-version");
+                arguments.push_back(version);
+            }
+            if (!removed.empty()) {
+                arguments.push_back("--removed");
+                arguments.push_back(removed);
+            }
+            if (!link.empty()) {
+                arguments.push_back("--link");
+                arguments.push_back(link);
+            }
+            arguments.push_back(source);
+            arguments.push_back(output);
+            arguments.push_back(std::to_string(part_mb));
+        } else if (kind == "batch") {
+            arguments.push_back("--batch");
+            arguments.push_back(source);
+            if (!link.empty()) {
+                arguments.push_back("--link");
+                arguments.push_back(link);
+            }
+        } else {
+            arguments.push_back(source);
+            arguments.push_back(output);
+            arguments.push_back(std::to_string(part_mb));
+        }
+
+        const std::string tool = sibling_binary("pack_game");
+        const pid_t pid = fork();
+        if (pid == 0) {
+            // Same rule as the installer child: the packer keeps this terminal, so its
+            // own header and bar are what the person sees while it works.
+            std::vector<char*> argv;
+            argv.push_back(const_cast<char*>("pack_game"));
+            for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+            argv.push_back(nullptr);
+            execvp(tool.c_str(), argv.data());
+            execv(tool.c_str(), argv.data());
+            _exit(127);
+        }
+        if (pid < 0) {
+            respond_json({{"ok", false}, {"error", "cannot start the packer"}});
+            return;
+        }
+
+        std::string shown = "pack_game";
+        for (const auto& argument : arguments) shown += " " + shell_quote(argument);
+        std::cout << "\n  [launcher] " << shown << std::endl;
+
+        state.pack.child = pid;
+        state.pack.kind = kind;
+        state.pack.output = kind == "batch" ? source + "/packed" : output;
+        state.pack.error.clear();
+        state.pack.exit_code = 0;
+        state.pack.finished = false;
+        respond_json({{"ok", true}});
+        return;
+    }
+    if (path.rfind("/api/pack/status", 0) == 0) {
+        bool running = false;
+        if (state.pack.child > 0) {
+            int status = 0;
+            const pid_t waited = waitpid(state.pack.child, &status, WNOHANG);
+            if (waited == 0) {
+                running = true;
+            } else {
+                state.pack.child = -1;
+                state.pack.finished = true;
+                state.pack.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+                if (state.pack.exit_code != 0) {
+                    state.pack.error = "the packer exited with an error";
+                    std::cout << "  [launcher] the packer exited with an error" << std::endl;
+                } else {
+                    std::cout << "  [launcher] pack finished into " << state.pack.output << std::endl;
+                }
+            }
+        }
+        respond_json({{"running", running},
+                      {"finished", state.pack.finished},
+                      {"exit", state.pack.exit_code},
+                      {"kind", state.pack.kind},
+                      {"output", state.pack.output},
+                      {"error", state.pack.error}});
+        return;
+    }
+    if (path.rfind("/api/pack/stop", 0) == 0 && method == "POST") {
+        if (state.pack.child > 0) {
+            std::cout << "  [launcher] stopping the packer" << std::endl;
+            kill(state.pack.child, SIGTERM);
+        }
+        respond_json({{"ok", true}});
         return;
     }
     if (path.rfind("/api/status", 0) == 0) {
