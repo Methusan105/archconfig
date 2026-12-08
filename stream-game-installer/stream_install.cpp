@@ -2101,7 +2101,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         respond_json({{"ok", true}});
         return;
     }
-    if (path == "/api/spool" && method == "POST") {    if (path.rfind("/api/jobs", 0) == 0) {
+    if (path.rfind("/api/jobs", 0) == 0) {
         discover_jobs(state);
         json list = json::array();
         for (auto& entry : state.jobs) list.push_back(job_snapshot(entry.second, false));
