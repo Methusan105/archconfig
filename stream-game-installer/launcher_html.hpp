@@ -227,7 +227,12 @@ async function browse(target) {
   const r = await fetch("/api/pick-folder", {method:"POST"}).then(r => r.json()).catch(() => ({}));
 
   if (r.available) {
-    if (r.path) { $(mtarget).value = r.path; if (mtarget === "dir") updateSpace(); }
+    if (r.path) {
+      $(mtarget).value = r.path;
+      // A value set from script fires no input event, so the buttons have to be
+      // refreshed by hand or they stay on "Pick a folder".
+      if (mtarget === "dir") { refreshGo(); updateSpace(); }
+    }
     return;
   }
   await openDir($(mtarget).value.trim() || $("dir").value.trim() || "");
@@ -250,7 +255,7 @@ $("mclose").onclick = () => { $("modal").style.display = "none"; };
 $("muse").onclick = () => {
   $(mtarget).value = mcurrent;
   $("modal").style.display = "none";
-  if (mtarget === "dir") updateSpace();
+  if (mtarget === "dir") { refreshGo(); updateSpace(); }
 };
 
 async function updateSpace() {

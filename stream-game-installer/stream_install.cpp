@@ -40,7 +40,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.6";
+constexpr const char* kVersion = "5.23.7";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1215,7 +1215,11 @@ bool command_exists(const std::string& name) {
     return std::system(("command -v " + name + " >/dev/null 2>&1").c_str()) == 0;
 }
 
-std::string run_for_path(const std::string& command, bool& ran) {
+// Some pickers answer "cancelled" with exit 1 (zenity, kdialog), others fail on a
+// missing session with the same code. `cancelled_is_one` tells them apart: false
+// means only a clean exit counts as having opened a dialog, so a broken XDG portal
+// falls through to the next picker instead of being read as a cancel.
+std::string run_for_path(const std::string& command, bool& ran, bool cancelled_is_one = true) {
     FILE* pipe = popen(command.c_str(), "r");
     if (pipe == nullptr) return "";
     char buffer[4096];
@@ -1223,7 +1227,7 @@ std::string run_for_path(const std::string& command, bool& ran) {
     size_t got = 0;
     while ((got = fread(buffer, 1, sizeof buffer, pipe)) > 0) out.append(buffer, got);
     const int status = pclose(pipe);
-    ran = (status == 0 || status == 1);
+    ran = cancelled_is_one ? (status == 0 || status == 1) : (status == 0);
     while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
     return status == 0 ? out : std::string();
 }
@@ -1241,7 +1245,7 @@ json pick_folder(const std::string& home) {
                 if (out) out << kPortalPickerScript;
             }
             const std::string path =
-                run_for_path("python3 " + shell_quote(script.string()) + " 2>/dev/null", ran);
+                run_for_path("python3 " + shell_quote(script.string()) + " 2>/dev/null", ran, false);
             fs::remove(script, ec);
             if (ran) return {{"available", true}, {"path", path}};
         }
@@ -1267,7 +1271,7 @@ json pick_folder(const std::string& home) {
             "print(d.get_filename() or '')\n"
             "d.destroy()\n";
         const std::string path =
-            run_for_path("python3 -c " + shell_quote(gtk_script) + " 2>/dev/null", ran);
+            run_for_path("python3 -c " + shell_quote(gtk_script) + " 2>/dev/null", ran, false);
         if (ran) return {{"available", true}, {"path", path}};
     }
 
