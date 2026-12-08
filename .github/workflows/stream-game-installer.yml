@@ -1,0 +1,164 @@
+name: Stream Game Installer
+
+# Builds the installer package on the runner, exercises it against a local
+# server (including a connection that dies mid-part), and publishes the package
+# plus the refreshed methurepos database to the 'mr' release.
+#
+# The Windows copy of the page lives in GameInstaller.ps1 inside this repo, so
+# it ships here too. The Games-and-Programs 'siw' release needs a token for that
+# repository and is uploaded separately.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'stream-game-installer/**'
+      - '.github/workflows/stream-game-installer.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed gcc nlohmann-json curl python namcap pacman-contrib github-cli
+
+      - name: Create the builder user
+        run: |
+          set -Eeuo pipefail
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/10-builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Check the versions match
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd stream-game-installer
+          cpp_pack=$(grep -oP 'kVersion = "\K[^"]+' pack_game.cpp)
+          cpp_inst=$(grep -oP 'kVersion = "\K[^"]+' stream_install.cpp)
+          ps1=$(grep -oP '\$script:Version = "\K[^"]+' GameInstaller.ps1)
+          pkg=$(grep -oP '^pkgver=\K.*' PKGBUILD)
+          echo "pack_game $cpp_pack | stream_install $cpp_inst | GameInstaller.ps1 $ps1 | PKGBUILD $pkg"
+          if [ "$cpp_pack" != "$cpp_inst" ] || [ "$cpp_pack" != "$ps1" ] || [ "$cpp_pack" != "$pkg" ]; then
+            echo "::error::version strings disagree"
+            exit 1
+          fi
+
+      - name: Build the package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd stream-game-installer
+          su builder -c 'cd "$PWD" && makepkg -f --noconfirm'
+          ls -l *.pkg.tar.zst
+
+      - name: Check the package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd stream-game-installer
+          namcap ./*.pkg.tar.zst 2>&1 | tee /tmp/namcap.txt || true
+          if grep -q ' E: ' /tmp/namcap.txt; then
+            echo "::error::namcap reported errors"
+            exit 1
+          fi
+
+      - name: Smoke test pack, install and a dropped connection
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd stream-game-installer
+          ./pack_game --version
+          ./stream_install --version
+
+          work=$(mktemp -d)
+          mkdir -p "$work/game" "$work/out" "$work/inst"
+          for i in 1 2 3 4; do head -c 1500000 /dev/urandom > "$work/game/f$i.bin"; done
+          ./pack_game "$work/game" "$work/out" 2 >/dev/null
+
+          cat > "$work/serve.py" <<'PY'
+          import http.server, os, sys
+          root, port = sys.argv[1], int(sys.argv[2])
+          dropped = {"done": False}
+          class H(http.server.SimpleHTTPRequestHandler):
+              def __init__(self, *a, **k): super().__init__(*a, directory=root, **k)
+              def log_message(self, *a): pass
+              def do_GET(self):
+                  path = self.translate_path(self.path)
+                  if not os.path.isfile(path): return super().do_GET()
+                  size = os.path.getsize(path)
+                  start, end = 0, size - 1
+                  rng = self.headers.get("Range")
+                  if rng and rng.startswith("bytes="):
+                      a, _, b = rng[6:].partition("-")
+                      start = int(a) if a else 0
+                      end = int(b) if b else size - 1
+                  self.send_response(206 if rng else 200)
+                  self.send_header("Content-Length", str(end - start + 1))
+                  self.send_header("Accept-Ranges", "bytes")
+                  if rng: self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                  self.end_headers()
+                  cut = (not dropped["done"]) and path.endswith(".0000") and start == 0
+                  sent, limit = 0, (300 * 1024 if cut else end - start + 1)
+                  with open(path, "rb") as f:
+                      f.seek(start)
+                      while sent < end - start + 1:
+                          data = f.read(min(65536, end - start + 1 - sent))
+                          if not data: break
+                          if sent >= limit:
+                              dropped["done"] = True
+                              self.connection.close()
+                              return
+                          self.wfile.write(data); sent += len(data)
+          http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+          PY
+          python3 "$work/serve.py" "$work/out" 8790 &
+          server=$!
+          sleep 1
+
+          ./stream_install "http://127.0.0.1:8790/game_installer.json" "$work/inst" > "$work/install.log" 2>&1 || {
+            cat "$work/install.log"; echo "::error::install failed"; exit 1; }
+          kill $server 2>/dev/null || true
+          cat "$work/install.log"
+
+          for i in 1 2 3 4; do
+            cmp "$work/game/f$i.bin" "$work/inst/f$i.bin" || { echo "::error::f$i.bin differs"; exit 1; }
+          done
+          if ! grep -q 'connection dropped' "$work/install.log"; then
+            echo "::error::the dropped connection was not retried"
+            exit 1
+          fi
+          echo "install survived the drop and every file matched"
+
+      - name: Publish the package and refresh the database
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd stream-game-installer
+          work=$(mktemp -d)
+          mkdir -p "$work/packages"
+          gh release download mr --repo "$GITHUB_REPOSITORY" --pattern 'methurepos.db*' --dir "$work" --clobber || true
+          cp ./*.pkg.tar.zst "$work/packages/"
+          if [ -f "$work/methurepos.db.tar.gz" ]; then
+            repo-add --remove "$work/methurepos.db.tar.gz" "$work"/packages/*.pkg.tar.zst
+          else
+            repo-add "$work/methurepos.db.tar.gz" "$work"/packages/*.pkg.tar.zst
+          fi
+          cp -fL "$work/methurepos.db.tar.gz" "$work/methurepos.db"
+          [ -f "$work/methurepos.files.tar.gz" ] && cp -fL "$work/methurepos.files.tar.gz" "$work/methurepos.files" || true
+          gh release upload mr "$work"/packages/*.pkg.tar.zst \
+            "$work/methurepos.db" "$work/methurepos.db.tar.gz" \
+            "$work/methurepos.files" "$work/methurepos.files.tar.gz" \
+            GameInstaller.ps1 --repo "$GITHUB_REPOSITORY" --clobber

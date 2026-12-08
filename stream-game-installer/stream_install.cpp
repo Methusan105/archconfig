@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.12";
+constexpr const char* kVersion = "5.23.13";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -2415,6 +2415,7 @@ int main(int argc, char* argv[]) {
     auto ring = std::make_unique<RingBuffer>();
     std::atomic<uint64_t> delivered {0};
     std::atomic<int> current_part {0};
+    std::atomic<uint64_t> part_base {0};
     std::atomic<uint64_t> downloaded {resume_seed};
     std::atomic<bool> download_complete {false};
     std::atomic<bool> abort {false};
@@ -2522,11 +2523,6 @@ int main(int argc, char* argv[]) {
     // Checkpoint what tar has certainly consumed, not what has been downloaded:
     // bytes still in the ring or the pipe are not on disk yet, so the recorded
     // offset is deliberately behind and the resumed stream re-syncs forward.
-    std::vector<uint64_t> part_sizes;
-    for (const auto& entry : manifest["archive_parts"]) {
-        part_sizes.push_back(entry.is_object() ? entry.value("size_bytes", uint64_t {0}) : 0);
-    }
-
     std::mutex checkpoint_mutex;
     std::condition_variable checkpoint_wake;
     std::atomic<bool> checkpointing {true};
@@ -2540,10 +2536,10 @@ int main(int argc, char* argv[]) {
                 const uint64_t offset = scanner.last_header();
                 save_resume(target_path, game_title, part, offset);
                 if (expected_bytes > 0) {
-                    uint64_t reached = offset;
-                    for (int i = 0; i < part && i < static_cast<int>(part_sizes.size()); ++i) {
-                        reached += part_sizes[static_cast<size_t>(i)];
-                    }
+                    // Byte accounting, not part sizes: older manifests list the parts
+                    // by name only, which used to make every percentage 0.
+                    const uint64_t reached =
+                        part_base.load(std::memory_order_relaxed) + offset;
                     const int percent = static_cast<int>(
                         std::min<uint64_t>(100, reached * 100 / expected_bytes));
                     g_resume_percent = percent;
@@ -2572,6 +2568,10 @@ int main(int argc, char* argv[]) {
 
         scanner.reset(start_offset);
         if (resume.valid && static_cast<int>(index) == resume.part) resume.valid = false;
+        // The counter already includes the byte this part resumes at, so take it off
+        // or the checkpoint would count that offset twice.
+        part_base.store(downloaded.load(std::memory_order_relaxed) - start_offset,
+                        std::memory_order_relaxed);
 
         if (!is_url(source.url)) {
             const fs::path local_path = source.url;
