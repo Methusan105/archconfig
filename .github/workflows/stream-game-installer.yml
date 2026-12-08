@@ -148,7 +148,7 @@ jobs:
           cd stream-game-installer/src
           work=$(mktemp -d)
           mkdir -p "$work/game" "$work/out" "$work/inst"
-          head -c 12000000 /dev/urandom > "$work/game/big.bin"
+          head -c 48000000 /dev/urandom > "$work/game/big.bin"
           ./pack_game "$work/game" "$work/out" 6 >/dev/null
 
           cat > "$work/slow.py" <<'PY'
@@ -187,7 +187,7 @@ jobs:
 
           ./stream_install --spool "http://127.0.0.1:8793/game_installer.json" "$work/inst" > "$work/first.log" 2>&1 &
           first=$!
-          sleep 4
+          sleep 6
           kill -INT "$first" 2>/dev/null || true
           sleep 2
           test -f "$work/inst/.stream-install.part" || { echo "::error::no part was kept on disk"; cat "$work/first.log"; exit 1; }
