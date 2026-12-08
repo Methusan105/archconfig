@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.22";
+constexpr const char* kVersion = "5.23.23";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1052,6 +1052,37 @@ fs::path detect_game_root(const fs::path& target, const json& manifest) {
     const int needed = std::max(2, static_cast<int>(tops.size()) / 2);
     if (best_path != target && best >= needed) return best_path;
     return target;
+}
+
+// What the pack says should be on disk, against what is there. Steam verifies before
+// it downloads; this is the same idea, at the granularity of whole files.
+struct VerifyCounts {
+    uint64_t total = 0;
+    uint64_t present = 0;
+    uint64_t missing_bytes = 0;
+};
+
+VerifyCounts verify_tree(const fs::path& root, const json& manifest) {
+    VerifyCounts counts;
+    if (!manifest.contains("structure") || !manifest["structure"].is_array()) return counts;
+    for (const auto& entry : manifest["structure"]) {
+        if (!entry.is_object()) continue;
+        const std::string relative = entry.value("relative_path", std::string());
+        if (relative.empty()) continue;
+        const uint64_t size = entry.value("size_bytes", uint64_t {0});
+        ++counts.total;
+        std::error_code error;
+        const fs::path path = root / relative;
+        if (fs::is_regular_file(path, error) && !error) {
+            const uint64_t have = fs::file_size(path, error);
+            if (!error && (size == 0 || have == size)) {
+                ++counts.present;
+                continue;
+            }
+        }
+        counts.missing_bytes += size;
+    }
+    return counts;
 }
 
 // A pack made from one level too high carries its own "<name>/" tree. Applied to a
@@ -2580,6 +2611,33 @@ int main(int argc, char* argv[]) {
             try { record_in >> record; } catch (const json::exception&) { record = json::object(); }
         }
         const std::string installed_version = record.value("target_version", std::string());
+
+        // Nothing to fetch when the pack's own file list is already there with the
+        // right sizes - a base pack has no version to compare, so trust the files.
+        if (!force_reinstall && !manifest.value("patch", false) &&
+            manifest.contains("structure") && !manifest["structure"].empty()) {
+            const fs::path where = detect_game_root(target_path, manifest);
+            const VerifyCounts counts = verify_tree(where, manifest);
+            if (counts.total > 0 && counts.present == counts.total) {
+                std::cout << "  verified " << counts.total << " files already on disk - nothing to "
+                          << "download" << std::endl;
+                write_install_record(target_path, game_title,
+                                     manifest.value("created_utc", std::string()),
+                                     manifest.value("archive_bytes", uint64_t {0}), manifest);
+                clear_resume(target_path);
+                if (!manifest.value("next", std::string()).empty()) {
+                    follow_next(manifest, base_url, api_assets, manifest_url, target_path);
+                }
+                std::cout << "  " << game_title << " is ready to play" << std::endl;
+                return 0;
+            }
+            if (counts.present > 0) {
+                std::cout << "  checked the folder: " << counts.present << " of " << counts.total
+                          << " files already there, "
+                          << ui::bytes(static_cast<double>(counts.missing_bytes)) << " to fetch"
+                          << std::endl;
+            }
+        }
 
         // An installed game pointed at a base pack should never re-download the base:
         // the base's next is where the machine actually needs to go.
