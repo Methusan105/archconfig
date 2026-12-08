@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.27";
+constexpr const char* kVersion = "5.23.28";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -71,7 +71,10 @@ void on_interrupt(int) {
                                "checkpoint\n");
     }
     if (length > 0) {
-        const ssize_t ignored = write(STDERR_FILENO, message, static_cast<size_t>(length));
+        // snprintf reports what it would have written, so a long message used to be
+        // written past the buffer as terminal garbage.
+        const size_t usable = std::min<size_t>(static_cast<size_t>(length), sizeof message - 1);
+        const ssize_t ignored = write(STDERR_FILENO, message, usable);
         (void)ignored;
     }
     _exit(130);
@@ -1340,6 +1343,27 @@ bool repair_install(CURL* curl, const fs::path& target_path, const json& manifes
     std::vector<uint64_t> starts(part_sizes.size(), 0);
     for (size_t i = 1; i < part_sizes.size(); ++i) starts[i] = starts[i - 1] + part_sizes[i - 1];
 
+    bool any_indexed = false;
+    for (const auto& item : plan) {
+        if (item.indexed) any_indexed = true;
+    }
+    if (!any_indexed) {
+        // Nothing recorded where these live, so skip the arithmetic probe and walk the
+        // archive's headers instead.
+        for (auto& item : plan) {
+            uint64_t found_offset = 0;
+            int found_part = 0;
+            std::cout << "  looking for " << item.path << " in the pack" << std::endl;
+            if (!locate_member(curl, sources, part_sizes, token, item.path, found_offset,
+                               found_part)) {
+                std::cout << "  could not find that member in the archive" << std::endl;
+                return false;
+            }
+            item.offset = found_offset;
+            item.part = found_part;
+        }
+    }
+
     // Prove the layout on one file before trusting offsets: fetch its header block and
     // check it is this very member.
     const RepairPlan& probe = plan.front();
@@ -1348,17 +1372,19 @@ bool repair_install(CURL* curl, const fs::path& target_path, const json& manifes
     const Request probe_request =
         github_request(probe_source.url, probe_source.api_asset ? token : "", probe_source.api_asset);
     std::string block;
-    if (!fetch_range(curl, probe_request, probe.offset - starts[static_cast<size_t>(probe.part)],
-                     kTarBlock, block) ||
-        block.size() < kTarBlock) {
-        std::cout << "  cannot read the archive far enough to repair it" << std::endl;
-        return false;
+    if (any_indexed) {
+        if (!fetch_range(curl, probe_request,
+                         probe.offset - starts[static_cast<size_t>(probe.part)], kTarBlock, block) ||
+            block.size() < kTarBlock) {
+            std::cout << "  cannot read the archive far enough to repair it" << std::endl;
+            return false;
+        }
     }
-    std::string stored(block.data(), 100);
+    std::string stored(block.data(), block.size() < 100 ? block.size() : 100);
     while (!stored.empty() && stored.back() == '\0') stored.pop_back();
     while (!stored.empty() && stored.front() == '.') stored.erase(stored.begin());
     while (!stored.empty() && stored.front() == '/') stored.erase(stored.begin());
-    if (!is_tar_header(block.data()) || stored != probe.path) {
+    if (any_indexed && (!is_tar_header(block.data()) || stored != probe.path)) {
         std::cout << "  the archive layout does not match the manifest; falling back to a normal "
                   << "install" << std::endl;
         return false;
@@ -1366,21 +1392,7 @@ bool repair_install(CURL* curl, const fs::path& target_path, const json& manifes
 
     // One member is a header plus its data, and the part it lives in serves ranges, so
     // a repair fetches exactly those bytes - not the part, and never the pack.
-    for (auto& item : plan) {
-        if (item.indexed) continue;
-        uint64_t found_offset = 0;
-        int found_part = 0;
-        std::cout << "  looking for " << item.path << " in the pack" << std::endl;
-        if (locate_member(curl, sources, part_sizes, token, item.path, found_offset, found_part)) {
-            item.offset = found_offset;
-            item.part = found_part;
-        } else {
-            std::cout << "  could not find that member in the archive" << std::endl;
-            return false;
-        }
-    }
-
-    std::map<int, std::vector<std::string>> by_part;    uint64_t fetched = 0;
+    uint64_t fetched = 0;
     uint64_t repaired = 0;
     for (const auto& item : plan) {
         if (item.part >= static_cast<int>(sources.size())) continue;
