@@ -79,6 +79,12 @@ button.danger{color:var(--bad);border-color:var(--bad)}
     </div>
     <div class="hint" id="space"></div>
 
+    <label style="display:flex;align-items:center;gap:8px;margin-top:14px;color:var(--text);font-size:13px">
+      <input type="checkbox" id="spool" style="width:auto;margin:0">
+      Keep the part being downloaded on disk
+    </label>
+    <div class="hint" id="spoolhint">A stop then resumes at the exact byte instead of the last file header. Costs up to one part of disk, deleted as each part finishes.</div>
+
     <label id="connlabel">Connections per part</label>
     <select id="connections">
       <option value="1">1 — default, lowest memory</option>
@@ -274,6 +280,14 @@ async function updateSpace() {
   $("space").textContent = r.free ? `${fmt(r.free)} free on that volume` : "";
 }
 
+async function setSpool(dir, on) {
+  if (!dir) return;
+  await fetch("/api/spool", {method:"POST", headers:{"content-type":"application/json"},
+    body: JSON.stringify({dir: dir, on: on})}).catch(() => {});
+  pollJobs();
+}
+$("spool").onchange = () => setSpool($("dir").value.trim(), $("spool").checked);
+
 async function install() {
   if (!selected) return;
   const body = {tag: selected.tag, manifest: selected.manifest, dir: $("dir").value.trim(),
@@ -320,7 +334,9 @@ function renderJobs() {
       ? Math.max(0, (100 * j.bytes / j.total) - j.resume_percent) : 0;
     // The resume point is the last file header, so it sits still while one large
     // file streams: say that, or the figure looks stuck.
-    const resume = j.running && j.resume_percent >= 0
+    const resume = j.spool
+      ? `<div class="hint">exact resume on — a stop continues at ${fmt(j.bytes)} of this part</div>`
+      : j.running && j.resume_percent >= 0
       ? `<div class="hint">if stopped: resumes at about ${j.resume_percent}%${j.resume_parts ? ` (part ${j.resume_part} of ${j.resume_parts})` : ""}${
           gap > 1 ? `, refetching ${fmt(j.total * gap / 100)} — it only moves when the file being written finishes` : ""}</div>`
       : "";
@@ -374,6 +390,8 @@ async function pollJobs() {
   jobs = r.jobs || [];
   renderJobs();
   syncInstallButtons();
+  const current = jobFor($("dir").value.trim());
+  $("spool").checked = !!(current && current.spool);
 }
 
 $("pause").onclick = async () => {
@@ -387,6 +405,13 @@ $("stop").onclick = async () => {
   const dir = $("dir").value.trim();
   if (!dir) return;
   const job = jobFor(dir);
+  if (job && job.running && !job.spool) {
+    if (confirm(`Keep the part on disk from the next run so stopping costs almost nothing?\n\nIt uses up to one part of disk space and is deleted as parts finish.`)) {
+      await fetch("/api/spool", {method:"POST", headers:{"content-type":"application/json"},
+        body: JSON.stringify({dir: dir, on: true})}).catch(() => {});
+      await pollJobs();
+    }
+  }
   if (job && job.running) {
     const where = job.resume_percent >= 0 && job.total
       ? `Rerunning it resumes at about ${job.resume_percent}% (part ${job.resume_part} of ${job.resume_parts}), so ${fmt(Math.max(0, job.bytes - job.total * job.resume_percent / 100))} is fetched again. The resume point is the last file header and only moves when the file being written finishes.`
@@ -399,6 +424,10 @@ $("stop").onclick = async () => {
 
 fetch("/api/caps").then(r => r.json()).then(c => {
   if (c.pause === false) { capsPause = false; $("pause").style.display = "none"; renderJobs(); }
+  if (c.spool === false) {
+    $("spool").parentElement.style.display = "none";
+    $("spoolhint").style.display = "none";
+  }
   if (c.connections === false) {
     $("connlabel").style.display = "none";
     $("connections").style.display = "none";
