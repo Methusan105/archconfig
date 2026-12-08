@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.13";
+constexpr const char* kVersion = "5.23.14";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1060,6 +1060,7 @@ struct PackState {
 // it means.
 struct InstallJob {
     pid_t child = -1;
+    pid_t observer = -1;
     std::string tag;
     std::string dir;
     uint64_t total = 0;
@@ -1311,6 +1312,54 @@ json pick_folder(const std::string& home) {
     return {{"available", false}, {"path", ""}};
 }
 
+// The page used to forget every transfer the moment the launcher restarted, which
+// left a running install invisible or shown at a frozen percentage. A running
+// stream_install is found by its command line instead.
+void discover_jobs(UiState& state) {
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator("/proc", error)) {
+        if (error) return;
+        const std::string name = entry.path().filename().string();
+        if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) continue;
+        const pid_t pid = static_cast<pid_t>(std::atoi(name.c_str()));
+        if (pid == getpid()) continue;
+
+        std::ifstream command(entry.path() / "cmdline", std::ios::binary);
+        if (!command) continue;
+        std::string raw((std::istreambuf_iterator<char>(command)), std::istreambuf_iterator<char>());
+        std::vector<std::string> arguments;
+        std::string current;
+        for (char c : raw) {
+            if (c == '\0') {
+                if (!current.empty()) arguments.push_back(current);
+                current.clear();
+            } else {
+                current += c;
+            }
+        }
+        if (!current.empty()) arguments.push_back(current);
+        if (arguments.size() < 3) continue;
+        if (arguments[0].size() < 14 ||
+            arguments[0].compare(arguments[0].size() - 14, 14, "stream_install") != 0) {
+            continue;
+        }
+        bool skip = false;
+        for (const auto& argument : arguments) {
+            if (argument == "--ui" || argument == "--check" || argument == "--status") skip = true;
+        }
+        if (skip) continue;
+        const std::string dir = arguments.back();
+        if (dir.empty() || dir.front() == '-' || state.jobs.count(dir) != 0) continue;
+        if (!fs::exists(fs::path("/proc") / std::to_string(pid) / "fd", error)) continue;
+
+        InstallJob job;
+        job.observer = pid;
+        job.dir = dir;
+        job.tag = fs::path(dir).filename().string();
+        state.jobs[dir] = job;
+    }
+}
+
 // The packer installs beside the launcher, so prefer that copy and let PATH answer
 // for a source tree.
 std::string sibling_binary(const std::string& name) {
@@ -1349,7 +1398,18 @@ void serve_client(int fd, const std::string& method, const std::string& path,
     // A job is running while its child has not been reaped; reaping here keeps the
     // page's view honest without a background thread.
     auto reap_job = [](InstallJob& job) {
-        if (job.child <= 0) return false;
+        if (job.child <= 0) {
+            // A transfer this launcher did not start: it is running for as long as
+            // its process exists.
+            if (job.observer > 0) {
+                std::error_code gone;
+                if (fs::exists(fs::path("/proc") / std::to_string(job.observer), gone)) return true;
+                job.observer = -1;
+                job.done = true;
+                return false;
+            }
+            return false;
+        }
         int status = 0;
         const pid_t waited = waitpid(job.child, &status, WNOHANG);
         if (waited == 0) return true;
@@ -1423,9 +1483,19 @@ void serve_client(int fd, const std::string& method, const std::string& path,
                 job.last_sample = now;
             }
         }
+        bool paused = job.paused;
+        if (running && job.observer > 0) {
+            std::ifstream stat(fs::path("/proc") / std::to_string(job.observer) / "stat");
+            std::string line;
+            std::getline(stat, line);
+            const size_t close = line.rfind(')');
+            if (close != std::string::npos && close + 2 < line.size() && line[close + 2] == 'T') {
+                paused = true;
+            }
+        }
         json out = {{"dir", job.dir},
                     {"tag", job.tag},
-                    {"paused", job.paused},
+                    {"paused", paused},
                     {"running", running},
                     {"bytes", bytes},
                     {"total", job.total},
@@ -1547,6 +1617,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
                   << std::endl;
         InstallJob& job = state.jobs[dir];
         job.child = pid;
+        job.observer = -1;
         job.dir = dir;
         job.tag = request.value("tag", std::string());
         job.total = total;
@@ -1563,6 +1634,7 @@ void serve_client(int fd, const std::string& method, const std::string& path,
         return;
     }
     if (path.rfind("/api/jobs", 0) == 0) {
+        discover_jobs(state);
         json list = json::array();
         for (auto& entry : state.jobs) list.push_back(job_snapshot(entry.second, false));
         respond_json({{"jobs", list}});
@@ -1570,21 +1642,32 @@ void serve_client(int fd, const std::string& method, const std::string& path,
     }
     if ((path.rfind("/api/pause", 0) == 0 || path.rfind("/api/resume", 0) == 0) && method == "POST") {
         const bool pause = path.rfind("/api/pause", 0) == 0;
+        discover_jobs(state);
         auto entry = state.jobs.find(asked_dir.empty() ? state.last_dir : asked_dir);
         bool paused = false;
-        if (entry != state.jobs.end() && entry->second.child > 0) {
-            kill(entry->second.child, pause ? SIGSTOP : SIGCONT);
-            entry->second.paused = pause;
-            paused = pause;
+        if (entry != state.jobs.end()) {
+            const pid_t target =
+                entry->second.child > 0 ? entry->second.child : entry->second.observer;
+            if (target > 0) {
+                kill(target, pause ? SIGSTOP : SIGCONT);
+                entry->second.paused = pause;
+                paused = pause;
+            }
         }
         respond_json({{"ok", true}, {"paused", paused}});
         return;
     }
     if (path.rfind("/api/stop", 0) == 0 && method == "POST") {
+        discover_jobs(state);
         auto entry = state.jobs.find(asked_dir.empty() ? state.last_dir : asked_dir);
-        if (entry != state.jobs.end() && entry->second.child > 0) {
-            std::cout << "  [launcher] stopping the installer for " << entry->second.dir << std::endl;
-            kill(entry->second.child, SIGTERM);
+        if (entry != state.jobs.end()) {
+            const pid_t target =
+                entry->second.child > 0 ? entry->second.child : entry->second.observer;
+            if (target > 0) {
+                std::cout << "  [launcher] stopping the installer for " << entry->second.dir
+                          << std::endl;
+                kill(target, SIGTERM);
+            }
         }
         respond_json({{"ok", true}});
         return;

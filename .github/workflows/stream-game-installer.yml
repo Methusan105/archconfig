@@ -141,6 +141,68 @@ jobs:
           fi
           echo "install survived the drop and every file matched"
 
+      - name: Test that the launcher finds a transfer it did not start
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd stream-game-installer/src
+          work=$(mktemp -d)
+          mkdir -p "$work/game" "$work/out" "$work/inst"
+          head -c 8000000 /dev/urandom > "$work/game/big.bin"
+          ./pack_game "$work/game" "$work/out" 2 >/dev/null
+
+          cat > "$work/slow.py" <<'PY'
+          import http.server, os, sys, time
+          root, port = sys.argv[1], int(sys.argv[2])
+          class H(http.server.SimpleHTTPRequestHandler):
+              def __init__(self, *a, **k): super().__init__(*a, directory=root, **k)
+              def log_message(self, *a): pass
+              def do_GET(self):
+                  path = self.translate_path(self.path)
+                  if not os.path.isfile(path): return super().do_GET()
+                  size = os.path.getsize(path)
+                  start, end = 0, size - 1
+                  rng = self.headers.get("Range")
+                  if rng and rng.startswith("bytes="):
+                      a, _, b = rng[6:].partition("-")
+                      start = int(a) if a else 0
+                      end = int(b) if b else size - 1
+                  self.send_response(206 if rng else 200)
+                  self.send_header("Content-Length", str(end - start + 1))
+                  self.send_header("Accept-Ranges", "bytes")
+                  if rng: self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                  self.end_headers()
+                  sent = 0
+                  with open(path, "rb") as f:
+                      f.seek(start)
+                      while sent < end - start + 1:
+                          data = f.read(min(65536, end - start + 1 - sent))
+                          if not data: break
+                          self.wfile.write(data); sent += len(data); time.sleep(0.03)
+          http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+          PY
+          python3 "$work/slow.py" "$work/out" 8792 &
+          server=$!
+          ./stream_install --ui --port 8791 > "$work/ui.log" 2>&1 &
+          launcher=$!
+          sleep 2
+          ./stream_install "http://127.0.0.1:8792/game_installer.json" "$work/inst" > "$work/inst.log" 2>&1 &
+          sleep 3
+
+          D="$work/inst" python3 - <<'PY' || { cat "$work/ui.log"; echo "::error::the launcher did not see the transfer"; exit 1; }
+          import json, os, urllib.request
+          want = os.environ["D"]
+          jobs = json.load(urllib.request.urlopen("http://127.0.0.1:8791/api/jobs"))["jobs"]
+          match = [j for j in jobs if j["dir"] == want and j["running"]]
+          assert match, jobs
+          print("launcher sees", want, "at", match[0]["bytes"], "bytes")
+          PY
+
+          curl -s -X POST "http://127.0.0.1:8791/api/stop?dir=$work/inst" >/dev/null
+          kill $launcher $server 2>/dev/null || true
+          sleep 1
+          tail -3 "$work/inst.log"
+
       - name: Publish the package and refresh the database
         if: github.ref == 'refs/heads/main'
         env:

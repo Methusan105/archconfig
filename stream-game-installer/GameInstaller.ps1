@@ -78,7 +78,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.13"
+$script:Version = "5.23.14"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -938,6 +938,25 @@ function Invoke-LauncherUi {
     $state = @{ Child = $null; Dir = ""; Total = [uint64]0; Rate = 0.0; Last = [uint64]0
                 LastAt = Get-Date; Error = ""; Done = $false }
     $packState = @{ Proc = $null; Kind = ""; Output = ""; Error = ""; Exit = 0; Finished = $false }
+
+    # A transfer started from the CLI should still show up here, exactly like the
+    # Linux launcher finds one by its command line.
+    function Find-RunningInstalls {
+        $found = @{}
+        try {
+            foreach ($proc in Get-CimInstance Win32_Process -ErrorAction SilentlyContinue) {
+                $line = [string]$proc.CommandLine
+                if (-not $line) { continue }
+                if ($line -notmatch 'GameInstaller\.ps1') { continue }
+                if ($line -notmatch '-Mode\s+["'']?install') { continue }
+                $match = [regex]::Match($line, '-InstallDir\s+(?:"([^"]+)"|(\S+))')
+                if (-not $match.Success) { continue }
+                $target = if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
+                if ($target) { $found[$target] = [int]$proc.ProcessId }
+            }
+        } catch { }
+        return $found
+    }
     # One entry per install folder, so a second game can start while the first runs.
     $jobs = @{}
 
@@ -1180,6 +1199,13 @@ function Invoke-LauncherUi {
                 Send-Json -Stream $stream -Value @{ ok = $true }
             }
             elseif ($path -eq "/api/jobs") {
+                foreach ($target in (Find-RunningInstalls).GetEnumerator()) {
+                    if (-not $jobs.ContainsKey($target.Key)) {
+                        $jobs[$target.Key] = @{ Proc = $null; Observer = $target.Value
+                            Tag = (Split-Path $target.Key -Leaf); Dir = $target.Key
+                            Total = [uint64]0; Error = ""; Done = $false }
+                    }
+                }
                 $list = @()
                 foreach ($key in @($jobs.Keys)) {
                     $job = $jobs[$key]
@@ -1192,6 +1218,10 @@ function Invoke-LauncherUi {
                             }
                         }
                         else { $running = $true }
+                    }
+                    elseif ($job.Observer) {
+                        if (Get-Process -Id $job.Observer -ErrorAction SilentlyContinue) { $running = $true }
+                        else { $job.Observer = $null; $job.Done = $true }
                     }
                     $bytes = [uint64]0
                     $progressPath = Join-Path $job.Dir ".stream-install.progress"
@@ -1217,6 +1247,11 @@ function Invoke-LauncherUi {
                     $job = $jobs[$target]
                     if ($job.Proc -and -not $job.Proc.HasExited) {
                         Stop-Process -Id $job.Proc.Id -Force -ErrorAction SilentlyContinue
+                        $stopped = $true
+                    }
+                    elseif ($job.Observer) {
+                        Stop-Process -Id $job.Observer -Force -ErrorAction SilentlyContinue
+                        $job.Observer = $null
                         $stopped = $true
                     }
                     $job.Error = "stopped"
