@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.20";
+constexpr const char* kVersion = "5.23.21";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -1036,18 +1036,6 @@ RangeResult stream_part_parallel(const std::string& url, const std::string& toke
 // game that already lives at the root, that leaves a second copy of the game beside
 // the real one, so detect it against the install record and move the files up.
 std::string unnest_payload(const fs::path& target, const json& manifest, const json& record) {
-    const bool debug = std::getenv("SGI_UNNEST_DEBUG") != nullptr;
-    if (debug) {
-        std::cerr << "[unnest] manifest structure="
-                  << (manifest.contains("structure") && manifest["structure"].is_array()
-                          ? static_cast<int>(manifest["structure"].size())
-                          : -1)
-                  << " record structure="
-                  << (record.contains("structure") && record["structure"].is_array()
-                          ? static_cast<int>(record["structure"].size())
-                          : -1)
-                  << std::endl;
-    }
     if (!manifest.contains("structure") || !manifest["structure"].is_array()) return "";
     const json& structure = manifest["structure"];
     if (structure.empty()) return "";
@@ -1080,12 +1068,6 @@ std::string unnest_payload(const fs::path& target, const json& manifest, const j
 
     std::error_code error;
     const fs::path nested = target / prefix;
-    if (const char* debug = std::getenv("SGI_UNNEST_DEBUG")) {
-        std::cerr << "[unnest] prefix=" << prefix << " record=" << record["structure"].size()
-                  << " dir=" << nested.string() << " isdir=" << fs::is_directory(nested, error)
-                  << std::endl;
-        (void)debug;
-    }
     if (!fs::is_directory(nested, error) || error) return "";
 
     uint64_t moved = 0;
@@ -2984,7 +2966,18 @@ int main(int argc, char* argv[]) {
             bool replayed = false;
             if (resume_here) {
                 const uint64_t have = fs::file_size(spool_path, size_error);
-                if (!size_error && have > resume.header) {
+                bool header_ok = false;
+                if (!size_error && have > resume.header + kTarBlock) {
+                    std::ifstream probe(spool_path, std::ios::binary);
+                    std::array<char, kTarBlock> block {};
+                    if (probe) {
+                        probe.seekg(static_cast<std::streamoff>(resume.header));
+                        probe.read(block.data(), block.size());
+                        header_ok = probe.gcount() == static_cast<std::streamsize>(block.size()) &&
+                                    is_tar_header(block.data());
+                    }
+                }
+                if (header_ok) {
                     std::ifstream spool(spool_path, std::ios::binary);
                     if (spool) {
                         spool.seekg(static_cast<std::streamoff>(resume.header));
