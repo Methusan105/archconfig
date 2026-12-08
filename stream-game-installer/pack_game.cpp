@@ -30,7 +30,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.28";
+constexpr const char* kVersion = "5.23.29";
 constexpr const char* kPartPrefix = "game_data.tar.";
 constexpr int kDefaultPartSizeMb = 2000;
 
@@ -770,7 +770,7 @@ int main(int argc, char* argv[]) {
         const std::string part_prefix =
             payload_mode ? ("update" + safe_version + ".") : std::string(kPartPrefix);
         const std::string split_options =
-            payload_mode ? "-d -a 3 --numeric-suffixes=1" : "-d -a 4";
+            payload_mode ? "-d -a 3 --numeric-suffixes=1" : "-d -a 3";
 
         const fs::path prefix = out_path / part_prefix;
         std::string command = "tar -cf - -b 512 --numeric-owner -C " +
@@ -824,7 +824,7 @@ int main(int argc, char* argv[]) {
 
                 const std::string patch_command =
                     "tar -cf - -b 512 --numeric-owner -C " + shell_quote(game_path.string()) +
-                    " --null -T " + shell_quote(file_list.string()) + " | split -d -a 4 -b " +
+                    " --null -T " + shell_quote(file_list.string()) + " | split -d -a 3 -b " +
                     part_size + " - " + shell_quote((out_path / part_prefix).string());
                 if (run_command(patch_command) != 0) {
                     fail("packing the patch for base " + plan.base + " failed");
