@@ -126,10 +126,10 @@ def is_scanning():
 def quota_on(mountpoint):
     if not shutil.which("quotaon"):
         return False
-    rc, out, err = run(["quotaon", "-p", "-u", mountpoint])
-    if rc == 0 and re.search(r"\bis on\b", out):
-        return True
-    return False
+    _, out, _ = run(["quotaon", "-p", "-u", mountpoint])
+    # quotaon -p exits 1 while any quota type is off on that filesystem, so its
+    # exit code says nothing about the user quota it just printed.
+    return re.search(r"\bis on\b", out) is not None
 
 
 def fs_status(mountpoint):

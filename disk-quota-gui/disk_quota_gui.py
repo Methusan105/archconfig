@@ -250,6 +250,7 @@ class QuotaWindow(Adw.ApplicationWindow):
         self.syncing = False
         self.loading_model = False
         self.user_widgets = []
+        self.progress_toast = None
 
         self.toasts = Adw.ToastOverlay()
         self.set_content(self.toasts)
@@ -285,6 +286,8 @@ class QuotaWindow(Adw.ApplicationWindow):
         self.fs_group.add(self.drive_row)
 
         self.state_row = Adw.ActionRow(title="Quota tracking")
+        self.spinner = Gtk.Spinner(valign=Gtk.Align.CENTER, visible=False)
+        self.state_row.add_suffix(self.spinner)
         self.state_label = Gtk.Label(label="Off")
         self.state_row.add_suffix(self.state_label)
         self.fs_group.add(self.state_row)
@@ -306,15 +309,31 @@ class QuotaWindow(Adw.ApplicationWindow):
             return self.fs_list[index]
         return self.fs_list[0] if self.fs_list else None
 
-    def toast(self, message):
-        self.toasts.add_toast(Adw.Toast(title=message, timeout=4))
+    def toast(self, message, timeout=4):
+        item = Adw.Toast(title=message, timeout=timeout)
+        self.toasts.add_toast(item)
+        return item
+
+    def set_progress(self, message):
+        """Hold an operation on screen: quota checks scan the whole drive."""
+        self.spinner.set_visible(True)
+        self.spinner.start()
+        self.set_state_label("scanning")
+        self.progress_toast = self.toast(message, timeout=0)
+
+    def clear_progress(self):
+        self.spinner.stop()
+        self.spinner.set_visible(False)
+        if self.progress_toast is not None:
+            self.progress_toast.dismiss()
+            self.progress_toast = None
 
     def show_about(self):
         dialog = Adw.AboutDialog(
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.0",
+            version="1.0.1",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )
@@ -448,10 +467,15 @@ class QuotaWindow(Adw.ApplicationWindow):
 
     def apply_switch(self, fs, action):
         self.switch_row.set_sensitive(False)
-        self.toast("Rebuilding quota data…" if action == "enable" else "Turning quotas off…")
+        self.set_progress(
+            "Rebuilding the quota database — this scans the whole drive, so it can take a minute"
+            if action == "enable"
+            else "Turning quota tracking off…"
+        )
         self.helper.call_async(action, self.on_switched, mountpoint=fs["mountpoint"])
 
     def on_switched(self, data, error):
+        self.clear_progress()
         self.switch_row.set_sensitive(True)
         if error is not None:
             self.toast(str(error))
@@ -464,8 +488,10 @@ class QuotaWindow(Adw.ApplicationWindow):
         self.syncing = False
         self.set_state_label(data.get("quota_state", "off"))
         if data.get("quota_on"):
+            self.toast("Quota tracking is on for this drive")
             self.load_users()
         else:
+            self.toast("Quota tracking is off for this drive")
             self.show_users([])
 
     def load_users(self):
