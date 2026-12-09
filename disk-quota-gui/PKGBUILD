@@ -1,0 +1,43 @@
+# Maintainer: Methusan105 <methusan105@users.noreply.github.com>
+pkgname=disk-quota-gui
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="GNOME window for per-user disk quotas on ext4 and XFS"
+arch=('any')
+url="https://github.com/Methusan105/archconfig"
+license=('MIT')
+depends=('python' 'python-gobject' 'gtk4' 'libadwaita' 'polkit' 'quota-tools')
+makedepends=('python')
+options=('!strip')
+
+source=('disk_quota_gui.py'
+        'disk_quota_helper.py'
+        'disk-quota-gui.desktop'
+        'disk-quota-gui.svg'
+        'io.github.methusan105.DiskQuota.policy'
+        'LICENSE')
+
+sha256sums=('71f4ca2228ade924833e7f7b4cf76918b2779a5fcc41d63c6876e589e6add8c2'
+            '20d3e95c7902f91bab336192a6e64b0af5c82f3df9bfaff9ff433f1bee620190'
+            '8d8872affa1d12b2c666d2d2c3c63ffa1db14595b5bf6b1f1a3c22b9186a91b7'
+            'c378524a7a2cb05afe2ac9aaa4816d6d1dd31e0df3274f072a7b3e9f4d543510'
+            'dd892d2fef5b2e6a26d75780959492e8cea4cec8ee108d57562805d5d1d563e4'
+            '31352c710ce288f48e18e5ab221bf44cc3ce59c8cd349eb61a57fce70ff563fc')
+
+check() {
+  python -m compileall -q disk_quota_gui.py disk_quota_helper.py
+
+  # The helper answers a plain status request without root, because that is what
+  # the window asks for before it ever needs a password.
+  python disk_quota_helper.py status | python -c 'import json,sys; data=json.load(sys.stdin); assert isinstance(data["filesystems"], list)'
+}
+
+package() {
+  install -Dm755 disk_quota_gui.py "$pkgdir/usr/bin/disk-quota-gui"
+  install -Dm755 disk_quota_helper.py "$pkgdir/usr/lib/disk-quota-gui/disk_quota_helper"
+  install -Dm644 disk-quota-gui.desktop "$pkgdir/usr/share/applications/disk-quota-gui.desktop"
+  install -Dm644 disk-quota-gui.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/disk-quota-gui.svg"
+  install -Dm644 io.github.methusan105.DiskQuota.policy \
+    "$pkgdir/usr/share/polkit-1/actions/io.github.methusan105.DiskQuota.policy"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

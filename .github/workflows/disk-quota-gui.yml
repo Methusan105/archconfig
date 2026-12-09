@@ -1,0 +1,185 @@
+name: Build disk-quota-gui
+
+# Builds the GNOME quota window in the cloud instead of on the desktop: the
+# source checks and makepkg both run here, so nothing heavy touches the machine
+# the window is meant for.
+#
+# The checks run before makepkg so a syntax error fails in seconds, and the
+# install step proves the package lands every file where the desktop entry, the
+# polkit action and the window expect to find them.
+#
+# Dispatch it with 'publish' to attach the built package to the 'mr' release and
+# fold it into methurepos.db, the same way build-package.yml does for AUR
+# packages.
+
+on:
+  push:
+    paths:
+      - 'disk-quota-gui/**'
+      - '.github/workflows/disk-quota-gui.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Attach the package to the mr release and update methurepos.db'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: >-
+          pacman -Syu --noconfirm --needed git sudo python polkit
+          desktop-file-utils libxml2 github-cli pacman-contrib
+
+      - name: Create the builder user
+        run: |
+          set -Eeuo pipefail
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/10-builder
+
+      - name: Check the sources before building
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd disk-quota-gui
+
+          python -m compileall -q disk_quota_gui.py disk_quota_helper.py
+          desktop-file-validate disk-quota-gui.desktop
+          xmllint --noout io.github.methusan105.DiskQuota.policy
+
+          # The helper answers a status request without root; the window asks for
+          # that before it ever needs a password.
+          python disk_quota_helper.py status \
+            | python -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d["filesystems"], list); assert "tools_installed" in d'
+
+          # repquota -n prints grace columns as text, so a parser that counts
+          # whitespace columns breaks the moment one is set. Pin the behaviour.
+          python - <<'PY'
+          import importlib.util
+
+          spec = importlib.util.spec_from_file_location("dqh", "disk_quota_helper.py")
+          dqh = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(dqh)
+
+          report = """*** Report for user quotas on device /dev/nvme0n1p5
+          Block grace time: 7days; Inode grace time: 7days
+                                  Block limits                File limits
+          User            used    soft    hard  grace    used  soft  hard  grace
+          ----------------------------------------------------------------------
+          1000      -- 5242880       0       0          12000     0     0
+          1001      +-  524288  524288  1048576  6days      900     0     0
+          """
+
+          rows = dqh.parse_repquota(report, {1000: "methu", 1001: "guest"})
+          assert rows[1000]["used_kb"] == 5242880, rows[1000]
+          assert rows[1001]["soft_kb"] == 524288 and rows[1001]["hard_kb"] == 1048576, rows[1001]
+          assert rows[1001]["name"] == "guest", rows[1001]
+          print("repquota parser: OK")
+          PY
+
+      - name: Build the package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # The checkout is owned by root and makepkg refuses to run as root, so
+          # the sources are copied into the builder's home and built there.
+          cp -a "$GITHUB_WORKSPACE/disk-quota-gui" /home/builder/
+          chown -R builder:builder /home/builder/disk-quota-gui
+
+          cat > /tmp/build.sh <<'SCRIPT'
+          set -Eeuo pipefail
+          cd "${HOME}/disk-quota-gui"
+          makepkg -s --noconfirm
+          SCRIPT
+
+          chmod 755 /tmp/build.sh
+          su builder -c "bash /tmp/build.sh"
+
+      - name: Install it and check where the files landed
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mapfile -t PKGS < <(find /home/builder/disk-quota-gui -maxdepth 1 -name '*.pkg.tar.zst')
+          if [ ${#PKGS[@]} -eq 0 ]; then
+            echo "::error::makepkg produced no package"
+            exit 1
+          fi
+
+          pacman -U --noconfirm "${PKGS[@]}"
+
+          # These are the paths the desktop entry, the polkit action and the
+          # window itself resolve against; a mismatch is a broken install even
+          # when the package builds.
+          test -x /usr/bin/disk-quota-gui
+          test -x /usr/lib/disk-quota-gui/disk_quota_helper
+          test -f /usr/share/applications/disk-quota-gui.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/disk-quota-gui.svg
+          test -f /usr/share/polkit-1/actions/io.github.methusan105.DiskQuota.policy
+
+          desktop-file-validate /usr/share/applications/disk-quota-gui.desktop
+          pkaction --action-id io.github.methusan105.DiskQuota.manage --verbose \
+            | grep -q 'org.freedesktop.policykit.exec.path'
+
+          # Depends pulled the quota commands in, and the GUI can import its stack.
+          command -v repquota setquota quotaon
+          python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); from gi.repository import Gtk, Adw; print('gtk', Gtk.get_major_version(), 'adw', Adw.MAJOR_VERSION)"
+
+          printf 'built: %s\n' "$(basename "${PKGS[0]}")"
+
+      - name: Attach to the release and refresh the database
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mapfile -t RAW_FILES < <(find /home/builder/disk-quota-gui -maxdepth 1 -name '*.pkg.tar.zst')
+          PKG_FILES=()
+          for f in "${RAW_FILES[@]}"; do
+            clean="$(printf '%s' "$f" | tr ':' '.')"
+            [ "$f" = "$clean" ] || mv -f "$f" "$clean"
+            PKG_FILES+=("$clean")
+          done
+
+          gh release upload mr "${PKG_FILES[@]}" \
+            --repo "${{ github.repository }}" --clobber
+
+          install -d /tmp/db
+          gh release download mr \
+            --repo "${{ github.repository }}" \
+            --pattern 'methurepos.db*' --dir /tmp/db --clobber || true
+
+          repo-add -q /tmp/db/methurepos.db.tar.gz "${PKG_FILES[@]}"
+
+          rm -f /tmp/db/methurepos.db
+          cp -f /tmp/db/methurepos.db.tar.gz /tmp/db/methurepos.db
+
+          gh release upload mr /tmp/db/methurepos.db /tmp/db/methurepos.db.tar.gz \
+            --repo "${{ github.repository }}" --clobber
+
+          for f in "${PKG_FILES[@]}"; do
+            gh release view mr --repo "${{ github.repository }}" --json assets \
+              --jq '.assets[].name' | grep -qx "$(basename "$f")" \
+              || { echo "::error::$(basename "$f") is in the database but missing from the release"; exit 1; }
+          done
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: disk-quota-gui-package
+          path: /home/builder/disk-quota-gui/*.pkg.tar.zst
+          if-no-files-found: error
