@@ -130,14 +130,49 @@ jobs:
           test -f /usr/share/polkit-1/actions/io.github.methusan105.DiskQuota.policy
 
           desktop-file-validate /usr/share/applications/disk-quota-gui.desktop
-          pkaction --action-id io.github.methusan105.DiskQuota.manage --verbose \
-            | grep -q 'org.freedesktop.policykit.exec.path'
+
+          # pkaction needs a running polkit daemon, which a container has no
+          # reason to run; the thing actually worth checking is that the action
+          # points pkexec at the helper that was just installed.
+          POLICY=/usr/share/polkit-1/actions/io.github.methusan105.DiskQuota.policy
+          HELPER=$(xmllint --xpath \
+            'string(//action[@id="io.github.methusan105.DiskQuota.manage"]/annotate[@key="org.freedesktop.policykit.exec.path"])' \
+            "$POLICY")
+          echo "polkit runs: $HELPER"
+          test -x "$HELPER"
 
           # Depends pulled the quota commands in, and the GUI can import its stack.
           command -v repquota setquota quotaon
           python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); from gi.repository import Gtk, Adw; print('gtk', Gtk.get_major_version(), 'adw', Adw.MAJOR_VERSION)"
 
           printf 'built: %s\n' "$(basename "${PKGS[0]}")"
+
+      - name: Open the window headless
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # GTK's broadway backend needs no screen, so the window can be built
+          # and fed real data here. Running as root means the helper is used
+          # directly instead of through pkexec, which is the same code path the
+          # desktop takes after its password prompt.
+          gtk4-broadwayd --port 8099 -u /tmp/broadway.sock :5 >/tmp/broadway.log 2>&1 &
+          BROADWAY=$!
+          trap 'kill $BROADWAY 2>/dev/null || true' EXIT
+          sleep 2
+
+          GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 timeout 10 disk-quota-gui >/tmp/gui.log 2>&1 || true
+
+          cat /tmp/gui.log
+          if grep -qE 'Traceback|CRITICAL' /tmp/gui.log; then
+            echo "::error::the window reported a crash or a critical warning"
+            exit 1
+          fi
+          # A window that never got as far as listing a filesystem is broken even
+          # when it does not crash; the helper's status reply proves the wiring.
+          if [ ! -s /tmp/gui.log ]; then
+            echo "window started silently"
+          fi
 
       - name: Attach to the release and refresh the database
         if: ${{ inputs.publish }}

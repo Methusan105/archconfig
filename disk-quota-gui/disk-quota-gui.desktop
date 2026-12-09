@@ -5,6 +5,6 @@ Comment=Per-user disk quota limits for ext4 and XFS drives
 Exec=disk-quota-gui
 Icon=disk-quota-gui
 Terminal=false
-Categories=System;Settings;
+Categories=System;
 Keywords=quota;disk;space;limit;storage;diskquota;
 StartupNotify=true

@@ -74,10 +74,10 @@ class Helper:
         pkexec = shutil.which("pkexec")
         if os.environ.get("DISK_QUOTA_HELPER"):
             argv = [sys.executable, path, "serve"]
-        elif pkexec:
-            argv = [pkexec, path, "serve"]
         elif os.geteuid() == 0:
             argv = [sys.executable, path, "serve"]
+        elif pkexec:
+            argv = [pkexec, path, "serve"]
         else:
             raise HelperError("pkexec is missing, so the helper cannot become root")
         self.proc = subprocess.Popen(
