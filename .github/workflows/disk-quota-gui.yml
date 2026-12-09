@@ -63,8 +63,8 @@ jobs:
           python disk_quota_helper.py status \
             | python -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d["filesystems"], list); assert "tools_installed" in d'
 
-          # repquota -n prints grace columns as text, so a parser that counts
-          # whitespace columns breaks the moment one is set. Pin the behaviour.
+          # repquota -n marks numeric ids with a hash (#1000) and prints grace
+          # as text once one is set. Both have silently dropped real rows.
           python - <<'PY'
           import importlib.util
 
@@ -77,13 +77,14 @@ jobs:
                                   Block limits                File limits
           User            used    soft    hard  grace    used  soft  hard  grace
           ----------------------------------------------------------------------
-          1000      -- 5242880       0       0          12000     0     0
-          1001      +-  524288  524288  1048576  6days      900     0     0
+          #1000     -- 5242880       0       0          12000     0     0
+          #1001     +-  524288  524288  1048576  6days      900     0     0
           """
 
           rows = dqh.parse_repquota(report, {1000: "methu", 1001: "guest"})
           assert rows[1000]["used_kb"] == 5242880, rows[1000]
           assert rows[1001]["soft_kb"] == 524288 and rows[1001]["hard_kb"] == 1048576, rows[1001]
+          assert set(rows) == {1000, 1001}, rows
           assert rows[1001]["name"] == "guest", rows[1001]
           print("repquota parser: OK")
           PY

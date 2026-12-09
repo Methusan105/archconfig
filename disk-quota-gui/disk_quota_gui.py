@@ -333,7 +333,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.1",
+            version="1.0.2",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )

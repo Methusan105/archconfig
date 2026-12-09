@@ -178,9 +178,14 @@ def parse_repquota(text, names):
     rows = {}
     for line in text.splitlines():
         fields = line.split()
-        if len(fields) < 5 or not fields[0].isdigit():
+        if len(fields) < 5:
             continue
-        uid = int(fields[0])
+        # -n asks for numeric ids and repquota marks them: the first column is
+        # "#1000", not "1000", and dropping the hash silently loses every row.
+        uid_field = fields[0].lstrip("#")
+        if not uid_field.isdigit():
+            continue
+        uid = int(uid_field)
         numbers = [int(token) for token in fields[1:] if re.fullmatch(r"-?\d+", token)]
         if len(numbers) < 6:
             continue
