@@ -338,7 +338,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.3",
+            version="1.0.4",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )
@@ -586,6 +586,14 @@ class QuotaWindow(Adw.ApplicationWindow):
         if hard_kb and fraction >= 0.9:
             bar.add_css_class("error")
         row.add_suffix(bar)
+
+        # The number the bar only hints at, in the row where the user is.
+        percent = Gtk.Label(label=f"{fraction * 100:.0f}%", valign=Gtk.Align.CENTER)
+        percent.add_css_class("caption")
+        percent.add_css_class("dim-label")
+        percent.set_size_request(38, -1)
+        percent.set_xalign(1.0)
+        row.add_suffix(percent)
 
         edit = Gtk.Button(icon_name="document-edit-symbolic", valign=Gtk.Align.CENTER)
         edit.add_css_class("flat")
