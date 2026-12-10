@@ -150,10 +150,13 @@ jobs:
           # tree correctly and empties it without removing the directory itself.
           python3 - <<'PY'
           import importlib.util, os, tempfile
+          from importlib.machinery import SourceFileLoader
 
-          spec = importlib.util.spec_from_file_location("dqg", "/usr/bin/disk-quota-gui")
-          gui = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(gui)
+          # /usr/bin/disk-quota-gui has no .py suffix, and spec_from_file_location
+          # returns None for that, so name the loader explicitly.
+          loader = SourceFileLoader("dqg", "/usr/bin/disk-quota-gui")
+          gui = importlib.util.module_from_spec(importlib.util.spec_from_loader("dqg", loader))
+          loader.exec_module(gui)
 
           base = tempfile.mkdtemp()
           os.makedirs(os.path.join(base, "a", "b"))
