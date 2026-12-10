@@ -156,6 +156,54 @@ def clear_browser_data(names):
     return freed
 
 
+# Electron and Qt apps keep their caches inside their own folder rather than in
+# ~/.cache, so the caches have to be found by name next to the data.
+APP_ROOTS = (".config", ".local/share")
+APP_CACHE_NAMES = (
+    "Cache",
+    "cache",
+    "CachedData",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "DawnCache",
+    "logs",
+    "Logs",
+    "Crashpad",
+    "Crash Reports",
+)
+
+
+def app_dirs():
+    """Every application folder directly under ~/.config and ~/.local/share."""
+    found = []
+    for root in APP_ROOTS:
+        base = os.path.join(home_dir(), root)
+        try:
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        found.append(entry.path)
+        except OSError:
+            continue
+    return found
+
+
+def app_dirs_with_sizes(limit=8):
+    sized = [(path, path_size_kb(path)) for path in app_dirs()]
+    sized.sort(key=lambda item: -item[1])
+    return [(path, kb) for path, kb in sized if kb][:limit]
+
+
+def app_caches_kb():
+    return sum(path_size_kb(os.path.join(app, name)) for app in app_dirs() for name in APP_CACHE_NAMES)
+
+
+def clear_app_caches():
+    return sum(clear_directory(os.path.join(app, name)) for app in app_dirs() for name in APP_CACHE_NAMES)
+
+
 def running_browsers():
     names = set()
     wanted = ("helium", "chrome", "chromium", "brave", "vivaldi", "msedge")
@@ -414,6 +462,7 @@ class FreeSpaceDialog(Adw.Dialog):
             ("trash", "Trash", "Files you already deleted"),
             ("thumbnails", "Thumbnail cache", "Regenerated as you browse"),
             ("cache", "App caches", "Everything else in ~/.cache"),
+            ("apps", "App caches", "Cache and log folders inside app folders in your home"),
             ("browser", "Browser caches", "Cache, code cache and shaders in every profile"),
             ("browserdata", "Browser site data", "Service Worker and IndexedDB; some sites ask you to sign in again"),
             ("pacman", "Package cache", "/var/cache/pacman/pkg, keeps the newest version"),
@@ -437,6 +486,13 @@ class FreeSpaceDialog(Adw.Dialog):
         )
         page.add(self.folder_group)
 
+        self.app_group = Adw.PreferencesGroup(
+            title="App folders",
+            description="Each app's own folder under ~/.config and ~/.local/share. Read-only; tap one to open it.",
+        )
+        page.add(self.app_group)
+        self.app_rows = []
+
         self.spinner_row = Adw.ActionRow(title="Measuring…")
         spinner = Gtk.Spinner(valign=Gtk.Align.CENTER)
         spinner.start()
@@ -459,6 +515,7 @@ class FreeSpaceDialog(Adw.Dialog):
                 "trash": sum(path_size_kb(path) for path in trash_dirs()),
                 "thumbnails": path_size_kb(os.path.join(cache_dir(), "thumbnails")),
                 "cache": path_size_kb(cache_dir()),
+                "apps": app_caches_kb(),
                 "browser": browser_data_kb(BROWSER_CACHES),
                 "browserdata": browser_data_kb(BROWSER_SITE_DATA),
             }
@@ -468,7 +525,8 @@ class FreeSpaceDialog(Adw.Dialog):
             except Exception as exc:
                 error = str(exc)
             folders = self.largest_folders()
-            on_main(lambda: self.render(folders, sizes, error))
+            apps = app_dirs_with_sizes()
+            on_main(lambda: self.render(folders, apps, sizes, error))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -484,7 +542,7 @@ class FreeSpaceDialog(Adw.Dialog):
         found.sort(key=lambda item: -item[1])
         return [item for item in found if item[1]][:limit]
 
-    def render(self, folders, sizes, error):
+    def render(self, folders, apps, sizes, error):
         self.folder_group.remove(self.spinner_row)
         self.folder_rows = []
         if not folders:
@@ -497,6 +555,16 @@ class FreeSpaceDialog(Adw.Dialog):
             row.connect("activated", lambda _r, n=name: self.open_folder(n))
             self.folder_group.add(row)
             self.folder_rows.append(row)
+
+        for row in self.app_rows:
+            self.app_group.remove(row)
+        self.app_rows = []
+        for path, kb in apps:
+            row = Adw.ActionRow(title=os.path.basename(path), subtitle=human_kb(kb), activatable=True)
+            row.set_tooltip_text(f"Open {path}")
+            row.connect("activated", lambda _r, p=path: self.open_path(p))
+            self.app_group.add(row)
+            self.app_rows.append(row)
 
         fs = self.window.fs_state or {}
         total = fs.get("total_kb") or 0
@@ -526,7 +594,7 @@ class FreeSpaceDialog(Adw.Dialog):
                 self.clean_rows[key]["size"].set_text("unavailable")
             else:
                 self.clean_rows[key]["size"].set_text(human_kb(sizes.get(f"{key}_kb", 0)))
-        for key in ("trash", "thumbnails", "cache", "browser", "browserdata"):
+        for key in ("trash", "thumbnails", "cache", "apps", "browser", "browserdata"):
             self.clean_rows[key]["size"].set_text(human_kb(sizes.get(key, 0)))
 
         for key, row in self.clean_rows.items():
@@ -537,8 +605,10 @@ class FreeSpaceDialog(Adw.Dialog):
             self.window.toast(error)
 
     def open_folder(self, name):
-        launcher = Gtk.UriLauncher.new(Gio.File.new_for_path(os.path.join(home_dir(), name)).get_uri())
-        launcher.launch(self, None, None, None)
+        self.open_path(os.path.join(home_dir(), name))
+
+    def open_path(self, path):
+        Gtk.UriLauncher.new(Gio.File.new_for_path(path).get_uri()).launch(self, None, None, None)
 
     def confirm(self, key):
         row = self.clean_rows[key]
@@ -569,6 +639,8 @@ class FreeSpaceDialog(Adw.Dialog):
                     freed = clear_directory(os.path.join(cache_dir(), "thumbnails"))
                 elif key == "cache":
                     freed = clear_directory(cache_dir())
+                elif key == "apps":
+                    freed = clear_app_caches()
                 elif key == "browser":
                     freed = clear_browser_data(BROWSER_CACHES)
                 elif key == "browserdata":
@@ -696,7 +768,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.7",
+            version="1.0.8",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )
