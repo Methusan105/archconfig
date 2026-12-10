@@ -36,6 +36,13 @@ The window itself is also in your app grid as **Disk Quotas**.
 3. Tap a user to set a **soft** limit (grace period) and a **hard** limit
    (writes are refused past it). Zero means no limit.
 
+The trash button in the header opens **Free up space**: the drive's free space,
+the largest folders in your home, and the cleanups whose contents come back on
+their own — trash, thumbnails, app caches, browser caches, browser site data,
+package cache and the system journal. Each asks before deleting and reports what
+it freed. Browser site data is the one that signs you out of sites that keep
+their session in IndexedDB.
+
 Turning **Enforce quotas** off stops tracking with `quotaoff`; the `usrquota`
 option stays in fstab, so tracking comes back on the next boot.
 

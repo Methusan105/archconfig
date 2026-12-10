@@ -94,6 +94,89 @@ def trash_dirs():
     return [os.path.join(base, "files"), os.path.join(base, "info")]
 
 
+# Chromium-family browsers keep their profile in ~/.config, and everything worth
+# reclaiming there is inside the profile rather than in ~/.cache.
+BROWSER_DIRS = (
+    "net.imput.helium",
+    "chromium",
+    "google-chrome",
+    "google-chrome-beta",
+    "vivaldi",
+    "BraveSoftware",
+    "microsoft-edge",
+    "Microsoft Edge",
+)
+BROWSER_CACHES = (
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "GPUPersistentCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "Shared Dictionary",
+)
+BROWSER_SITE_DATA = ("Service Worker", "IndexedDB", "Session Storage")
+
+
+def browser_profiles():
+    """Every Chromium profile directory under ~/.config, one level of vendor dirs deep."""
+    found = []
+    for name in BROWSER_DIRS:
+        base = os.path.join(home_dir(), ".config", name)
+        if not os.path.isdir(base):
+            continue
+        candidates = [base]
+        try:
+            candidates += [entry.path for entry in os.scandir(base) if entry.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+        for candidate in candidates:
+            try:
+                children = [entry.name for entry in os.scandir(candidate) if entry.is_dir(follow_symlinks=False)]
+            except OSError:
+                continue
+            if "Default" in children or any(child.startswith("Profile ") for child in children):
+                for child in children:
+                    if child == "Default" or child.startswith("Profile "):
+                        found.append(os.path.join(candidate, child))
+    return found
+
+
+def browser_data_kb(names):
+    return sum(path_size_kb(os.path.join(profile, name)) for profile in browser_profiles() for name in names)
+
+
+def clear_browser_data(names):
+    freed = 0
+    for profile in browser_profiles():
+        for name in names:
+            freed += clear_directory(os.path.join(profile, name))
+    return freed
+
+
+def running_browsers():
+    names = set()
+    wanted = ("helium", "chrome", "chromium", "brave", "vivaldi", "msedge")
+    try:
+        pids = [entry for entry in os.listdir("/proc") if entry.isdigit()]
+    except OSError:
+        return ""
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as handle:
+                comm = handle.read().strip().lower()
+        except OSError:
+            continue
+        if "crashpad" in comm:
+            continue
+        for name in wanted:
+            if comm == name or comm.startswith(name + "-"):
+                names.add(name.capitalize())
+    return ", ".join(sorted(names))
+
+
 class HelperError(Exception):
     pass
 
@@ -331,6 +414,8 @@ class FreeSpaceDialog(Adw.Dialog):
             ("trash", "Trash", "Files you already deleted"),
             ("thumbnails", "Thumbnail cache", "Regenerated as you browse"),
             ("cache", "App caches", "Everything else in ~/.cache"),
+            ("browser", "Browser caches", "Cache, code cache and shaders in every profile"),
+            ("browserdata", "Browser site data", "Service Worker and IndexedDB; some sites ask you to sign in again"),
             ("pacman", "Package cache", "/var/cache/pacman/pkg, keeps the newest version"),
             ("journal", "System journal", "/var/log/journal, cut back to 200 MiB"),
         ):
@@ -374,6 +459,8 @@ class FreeSpaceDialog(Adw.Dialog):
                 "trash": sum(path_size_kb(path) for path in trash_dirs()),
                 "thumbnails": path_size_kb(os.path.join(cache_dir(), "thumbnails")),
                 "cache": path_size_kb(cache_dir()),
+                "browser": browser_data_kb(BROWSER_CACHES),
+                "browserdata": browser_data_kb(BROWSER_SITE_DATA),
             }
             try:
                 sizes.update(self.window.helper.call("reclaimable"))
@@ -426,12 +513,20 @@ class FreeSpaceDialog(Adw.Dialog):
         else:
             self.free_value.set_text("unknown")
 
+        running = running_browsers()
+        if running:
+            self.clean_rows["browser"]["row"].set_subtitle(
+                f"Cache, code cache and shaders — quit {running} first"
+            )
+            self.clean_rows["browserdata"]["row"].set_subtitle(
+                f"Service Worker and IndexedDB — quit {running} first, signs you out of some sites"
+            )
         for key in ("pacman", "journal"):
             if error:
                 self.clean_rows[key]["size"].set_text("unavailable")
             else:
                 self.clean_rows[key]["size"].set_text(human_kb(sizes.get(f"{key}_kb", 0)))
-        for key in ("trash", "thumbnails", "cache"):
+        for key in ("trash", "thumbnails", "cache", "browser", "browserdata"):
             self.clean_rows[key]["size"].set_text(human_kb(sizes.get(key, 0)))
 
         for key, row in self.clean_rows.items():
@@ -447,9 +542,12 @@ class FreeSpaceDialog(Adw.Dialog):
 
     def confirm(self, key):
         row = self.clean_rows[key]
+        body = f"{human_kb(row['kb'])} will be deleted. This cannot be undone."
+        if key == "browserdata":
+            body += " Sites that keep their session in IndexedDB will ask you to sign in again."
         dialog = Adw.AlertDialog(
             heading=f"Clear {row['row'].get_title().lower()}?",
-            body=f"{human_kb(row['kb'])} will be deleted. This cannot be undone.",
+            body=body,
         )
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("clear", "Clear")
@@ -471,6 +569,10 @@ class FreeSpaceDialog(Adw.Dialog):
                     freed = clear_directory(os.path.join(cache_dir(), "thumbnails"))
                 elif key == "cache":
                     freed = clear_directory(cache_dir())
+                elif key == "browser":
+                    freed = clear_browser_data(BROWSER_CACHES)
+                elif key == "browserdata":
+                    freed = clear_browser_data(BROWSER_SITE_DATA)
                 else:
                     freed = int(self.window.helper.call("cleanup", target=key).get("freed_kb", 0))
                 error = None
@@ -594,7 +696,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.6",
+            version="1.0.7",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )
