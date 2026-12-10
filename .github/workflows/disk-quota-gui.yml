@@ -157,12 +157,57 @@ jobs:
           # and fed real data here. Running as root means the helper is used
           # directly instead of through pkexec, which is the same code path the
           # desktop takes after its password prompt.
+          # A container has no quota-enabled filesystem, so the window would
+          # only ever draw its empty state. This stub hands it a drive that is
+          # tracking quotas with users near and over their limits, which is the
+          # only way the row widgets, the percentages and the warning chips get
+          # built at all.
+          cat > /tmp/quota_stub.py <<'STUB'
+          import json, sys
+
+          FILESYSTEMS = [
+              {"mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"},
+              {"mountpoint": "/mnt/data", "device": "/dev/sdb1", "fstype": "xfs"},
+          ]
+          USERS = [
+              {"uid": 1000, "name": "methu", "used_kb": 4404019, "soft_kb": 5242880, "hard_kb": 5242880, "used_inodes": 1},
+              {"uid": 1001, "name": "guest", "used_kb": 1048576, "soft_kb": 0, "hard_kb": 0, "used_inodes": 1},
+              {"uid": 1002, "name": "media", "used_kb": 6291456, "soft_kb": 5242880, "hard_kb": 5242880, "used_inodes": 1},
+          ]
+
+          def filesystem(mountpoint):
+              return {
+                  "mountpoint": mountpoint, "device": "/dev/sda1", "fstype": "ext4",
+                  "quota_state": "on", "quota_on": True, "fstab_option": True,
+                  "quota_files": True, "total_kb": 20971520, "free_kb": 1048576,
+              }
+
+          for line in sys.stdin:
+              request = json.loads(line)
+              action = request.get("action")
+              if action == "status":
+                  data = {"tools_installed": True, "scanning": False, "filesystems": FILESYSTEMS}
+              elif action == "fs":
+                  data = filesystem(request.get("mountpoint", "/"))
+              elif action == "users":
+                  data = USERS
+              elif action == "set":
+                  data = USERS
+              elif action in ("enable", "disable"):
+                  data = filesystem(request.get("mountpoint", "/"))
+              else:
+                  data = None
+              sys.stdout.write(json.dumps({"ok": True, "data": data}) + "\n")
+              sys.stdout.flush()
+          STUB
+
           gtk4-broadwayd --port 8099 -u /tmp/broadway.sock :5 >/tmp/broadway.log 2>&1 &
           BROADWAY=$!
           trap 'kill $BROADWAY 2>/dev/null || true' EXIT
           sleep 2
 
-          GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 timeout 10 disk-quota-gui >/tmp/gui.log 2>&1 || true
+          DISK_QUOTA_HELPER=/tmp/quota_stub.py \
+            GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 timeout 10 disk-quota-gui >/tmp/gui.log 2>&1 || true
 
           cat /tmp/gui.log
           if grep -qE 'Traceback|CRITICAL' /tmp/gui.log; then
