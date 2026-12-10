@@ -338,7 +338,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.4",
+            version="1.0.5",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )
@@ -559,16 +559,28 @@ class QuotaWindow(Adw.ApplicationWindow):
         used_kb = user.get("used_kb") or 0
         hard_kb = user.get("hard_kb") or 0
         drive_free = (self.fs_state or {}).get("free_kb") or 0
+
+        # Free space for this user is whatever runs out first: the quota, or
+        # the drive itself. A 5 GiB headroom under a quota is worth nothing on a
+        # drive with 200 MiB left, so the smaller number is the honest one.
+        quota_free = max(0, hard_kb - used_kb) if hard_kb else None
+        free_kb = drive_free if quota_free is None else min(quota_free, drive_free)
+        bound_by = "the drive" if quota_free is None or drive_free < quota_free else "the quota"
+
         if hard_kb:
-            left_kb = max(0, hard_kb - used_kb)
-            subtitle = f"{human_kb(used_kb)} used of {human_kb(hard_kb)} · {human_kb(left_kb)} left"
+            subtitle = f"{human_kb(used_kb)} used of {human_kb(hard_kb)} · {human_kb(free_kb)} free"
         else:
-            subtitle = f"{human_kb(used_kb)} used · no limit · {human_kb(drive_free)} free on the drive"
+            subtitle = f"{human_kb(used_kb)} used · no limit · {human_kb(free_kb)} free"
 
         row = Adw.ActionRow(title=user["name"], subtitle=subtitle, activatable=True)
+        row.set_tooltip_text(f"Free space is limited by {bound_by}")
 
         if hard_kb and used_kb >= hard_kb:
             row.add_suffix(self.chip("Over limit", "error"))
+        elif free_kb <= 0:
+            row.add_suffix(self.chip("Drive full", "error"))
+        elif capacity_kb and drive_free < capacity_kb * 0.05:
+            row.add_suffix(self.chip("Drive nearly full", "warning"))
         elif hard_kb and used_kb >= hard_kb * 0.9:
             row.add_suffix(self.chip("Almost full", "warning"))
 
@@ -582,6 +594,9 @@ class QuotaWindow(Adw.ApplicationWindow):
             fraction = used_kb / hard_kb
         elif capacity_kb:
             fraction = used_kb / capacity_kb
+        if capacity_kb and drive_free < capacity_kb * 0.05:
+            # A nearly full drive matters more than a comfortable quota.
+            fraction = max(fraction, 0.9)
         bar.set_value(min(1.0, max(0.0, fraction)))
         if hard_kb and fraction >= 0.9:
             bar.add_css_class("error")
