@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 import gi
 
@@ -202,6 +203,53 @@ def app_caches_kb():
 
 def clear_app_caches():
     return sum(clear_directory(os.path.join(app, name)) for app in app_dirs() for name in APP_CACHE_NAMES)
+
+
+# Capy keeps a checkout per thread under ~/.capy, which no cache row would ever
+# find. A worktree still in use has to survive, so only idle ones are removed.
+CAPY_HOME = os.path.join(home_dir(), ".capy")
+CAPY_SCRATCH = (".capy/work", ".capy/tool-outputs")
+WORKTREE_IDLE_SECONDS = 3600
+
+
+def capy_scratch_kb():
+    return sum(path_size_kb(os.path.join(home_dir(), rel)) for rel in CAPY_SCRATCH)
+
+
+def worktree_dirs():
+    try:
+        with os.scandir(os.path.join(CAPY_HOME, "worktrees")) as entries:
+            return [entry.path for entry in entries if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+
+
+def idle_worktree_dirs(idle=WORKTREE_IDLE_SECONDS):
+    """Worktrees nothing has touched for a while; an open thread keeps its own busy."""
+    cutoff = time.time() - idle
+    fresh = []
+    for path in worktree_dirs():
+        try:
+            if os.path.getmtime(path) >= cutoff:
+                fresh.append(path)
+        except OSError:
+            continue
+    return [path for path in worktree_dirs() if path not in fresh], fresh
+
+
+def capy_reclaimable_kb():
+    """Only what Clear would actually remove: scratch plus the idle worktrees."""
+    stale, _fresh = idle_worktree_dirs()
+    return capy_scratch_kb() + sum(path_size_kb(path) for path in stale)
+
+
+def clear_capy():
+    freed = sum(clear_directory(os.path.join(home_dir(), rel)) for rel in CAPY_SCRATCH)
+    stale, _fresh = idle_worktree_dirs()
+    for path in stale:
+        freed += path_size_kb(path)
+        shutil.rmtree(path, ignore_errors=True)
+    return freed
 
 
 def running_browsers():
@@ -462,6 +510,7 @@ class FreeSpaceDialog(Adw.Dialog):
             ("trash", "Trash", "Files you already deleted"),
             ("thumbnails", "Thumbnail cache", "Regenerated as you browse"),
             ("cache", "App caches", "Everything else in ~/.cache"),
+            ("capy", "Capy scratch and worktrees", "Scratch files, tool output, and worktrees idle for over an hour"),
             ("apps", "App caches", "Cache and log folders inside app folders in your home"),
             ("browser", "Browser caches", "Cache, code cache and shaders in every profile"),
             ("browserdata", "Browser site data", "Service Worker and IndexedDB; some sites ask you to sign in again"),
@@ -515,6 +564,7 @@ class FreeSpaceDialog(Adw.Dialog):
                 "trash": sum(path_size_kb(path) for path in trash_dirs()),
                 "thumbnails": path_size_kb(os.path.join(cache_dir(), "thumbnails")),
                 "cache": path_size_kb(cache_dir()),
+                "capy": capy_reclaimable_kb(),
                 "apps": app_caches_kb(),
                 "browser": browser_data_kb(BROWSER_CACHES),
                 "browserdata": browser_data_kb(BROWSER_SITE_DATA),
@@ -581,6 +631,12 @@ class FreeSpaceDialog(Adw.Dialog):
         else:
             self.free_value.set_text("unknown")
 
+        _stale, fresh = idle_worktree_dirs()
+        if fresh:
+            self.clean_rows["capy"]["row"].set_subtitle(
+                f"Scratch and tool output; skips {len(fresh)} worktree(s) used in the last hour"
+            )
+
         running = running_browsers()
         if running:
             self.clean_rows["browser"]["row"].set_subtitle(
@@ -594,7 +650,7 @@ class FreeSpaceDialog(Adw.Dialog):
                 self.clean_rows[key]["size"].set_text("unavailable")
             else:
                 self.clean_rows[key]["size"].set_text(human_kb(sizes.get(f"{key}_kb", 0)))
-        for key in ("trash", "thumbnails", "cache", "apps", "browser", "browserdata"):
+        for key in ("trash", "thumbnails", "cache", "capy", "apps", "browser", "browserdata"):
             self.clean_rows[key]["size"].set_text(human_kb(sizes.get(key, 0)))
 
         for key, row in self.clean_rows.items():
@@ -613,6 +669,8 @@ class FreeSpaceDialog(Adw.Dialog):
     def confirm(self, key):
         row = self.clean_rows[key]
         body = f"{human_kb(row['kb'])} will be deleted. This cannot be undone."
+        if key == "capy":
+            body += " Idle worktrees lose their checkout; an open Capy thread rebuilds its own."
         if key == "browserdata":
             body += " Sites that keep their session in IndexedDB will ask you to sign in again."
         dialog = Adw.AlertDialog(
@@ -639,6 +697,8 @@ class FreeSpaceDialog(Adw.Dialog):
                     freed = clear_directory(os.path.join(cache_dir(), "thumbnails"))
                 elif key == "cache":
                     freed = clear_directory(cache_dir())
+                elif key == "capy":
+                    freed = clear_capy()
                 elif key == "apps":
                     freed = clear_app_caches()
                 elif key == "browser":
@@ -768,7 +828,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.8",
+            version="1.0.9",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )
