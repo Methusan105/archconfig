@@ -185,6 +185,10 @@ jobs:
           for line in sys.stdin:
               request = json.loads(line)
               action = request.get("action")
+              # Proof the window really asked, so a silent stub is not mistaken
+              # for a rendered list.
+              with open("/tmp/stub_calls.log", "a") as calls:
+                  calls.write(f"{action}\n")
               if action == "status":
                   data = {"tools_installed": True, "scanning": False, "filesystems": FILESYSTEMS}
               elif action == "fs":
@@ -219,6 +223,11 @@ jobs:
           if [ ! -s /tmp/gui.log ]; then
             echo "window started silently"
           fi
+          if ! grep -qx users /tmp/stub_calls.log 2>/dev/null; then
+            echo "::error::the window never asked for the user list"
+            exit 1
+          fi
+          echo "the window drew $(wc -l < /tmp/stub_calls.log) helper replies, users included"
 
       - name: Attach to the release and refresh the database
         if: ${{ inputs.publish }}
