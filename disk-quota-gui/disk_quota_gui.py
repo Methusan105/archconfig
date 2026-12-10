@@ -292,6 +292,11 @@ class QuotaWindow(Adw.ApplicationWindow):
         self.state_row.add_suffix(self.state_label)
         self.fs_group.add(self.state_row)
 
+        self.free_row = Adw.ActionRow(title="Free space")
+        self.free_value = Gtk.Label(label="—")
+        self.free_row.add_suffix(self.free_value)
+        self.fs_group.add(self.free_row)
+
         self.switch_row = Adw.SwitchRow(title="Enforce quotas", subtitle="Cap what each user may write to this drive")
         self.switch_row.connect("notify::active", self.on_switch)
         self.fs_group.add(self.switch_row)
@@ -333,7 +338,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.2",
+            version="1.0.3",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )
@@ -415,6 +420,7 @@ class QuotaWindow(Adw.ApplicationWindow):
         self.fs_state = data
         self.title_widget.set_subtitle(f"{data['mountpoint']} · {data['fstype']}")
 
+        self.update_free_space(data)
         self.syncing = True
         self.switch_row.set_active(bool(data.get("quota_on")))
         self.syncing = False
@@ -424,6 +430,21 @@ class QuotaWindow(Adw.ApplicationWindow):
             self.load_users()
         else:
             self.show_users([])
+
+    def update_free_space(self, fs):
+        total = fs.get("total_kb") or 0
+        free = fs.get("free_kb") or 0
+        for name in ("success", "warning", "error"):
+            self.free_value.remove_css_class(name)
+        if not total:
+            self.free_value.set_text("unknown")
+            return
+        self.free_value.set_text(f"{human_kb(free)} free of {human_kb(total)}")
+        share = free / total
+        if share < 0.05:
+            self.free_value.add_css_class("error")
+        elif share < 0.10:
+            self.free_value.add_css_class("warning")
 
     def set_state_label(self, state):
         for name in ("success", "warning", "error", "dim-label"):
@@ -483,6 +504,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             self.load_fs()
             return
         self.fs_state = data
+        self.update_free_space(data)
         self.syncing = True
         self.switch_row.set_active(bool(data.get("quota_on")))
         self.syncing = False
@@ -525,6 +547,9 @@ class QuotaWindow(Adw.ApplicationWindow):
         capacity = 0
         if self.fs_state is not None:
             capacity = self.fs_state.get("total_kb") or 0
+            self.users_group.set_description(
+                f"{human_kb(self.fs_state.get('free_kb'))} free on {self.fs_state['mountpoint']}"
+            )
         for user in rows:
             row = self.build_user_row(user, capacity)
             self.users_group.add(row)
@@ -533,12 +558,19 @@ class QuotaWindow(Adw.ApplicationWindow):
     def build_user_row(self, user, capacity_kb):
         used_kb = user.get("used_kb") or 0
         hard_kb = user.get("hard_kb") or 0
+        drive_free = (self.fs_state or {}).get("free_kb") or 0
         if hard_kb:
-            subtitle = f"{human_kb(used_kb)} used of {human_kb(hard_kb)}"
+            left_kb = max(0, hard_kb - used_kb)
+            subtitle = f"{human_kb(used_kb)} used of {human_kb(hard_kb)} · {human_kb(left_kb)} left"
         else:
-            subtitle = f"{human_kb(used_kb)} used · no limit"
+            subtitle = f"{human_kb(used_kb)} used · no limit · {human_kb(drive_free)} free on the drive"
 
         row = Adw.ActionRow(title=user["name"], subtitle=subtitle, activatable=True)
+
+        if hard_kb and used_kb >= hard_kb:
+            row.add_suffix(self.chip("Over limit", "error"))
+        elif hard_kb and used_kb >= hard_kb * 0.9:
+            row.add_suffix(self.chip("Almost full", "warning"))
 
         bar = Gtk.LevelBar()
         bar.set_min_value(0)
@@ -562,6 +594,12 @@ class QuotaWindow(Adw.ApplicationWindow):
         row.add_suffix(edit)
         row.connect("activated", lambda *_: self.open_limits(user))
         return row
+
+    def chip(self, text, style):
+        label = Gtk.Label(label=text, valign=Gtk.Align.CENTER)
+        label.add_css_class("caption")
+        label.add_css_class(style)
+        return label
 
     def open_limits(self, user):
         if self.fs_state is None or not self.fs_state.get("quota_on"):
