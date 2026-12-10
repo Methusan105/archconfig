@@ -146,6 +146,27 @@ jobs:
           command -v repquota setquota quotaon
           python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); from gi.repository import Gtk, Adw; print('gtk', Gtk.get_major_version(), 'adw', Adw.MAJOR_VERSION)"
 
+          # The free-space panel deletes by walking trees, so prove it measures a
+          # tree correctly and empties it without removing the directory itself.
+          python3 - <<'PY'
+          import importlib.util, os, tempfile
+
+          spec = importlib.util.spec_from_file_location("dqg", "/usr/bin/disk-quota-gui")
+          gui = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(gui)
+
+          base = tempfile.mkdtemp()
+          os.makedirs(os.path.join(base, "a", "b"))
+          with open(os.path.join(base, "a", "b", "x"), "wb") as handle:
+              handle.write(b"0" * 8192)
+
+          assert gui.path_size_kb(base) == 8, gui.path_size_kb(base)
+          assert gui.clear_directory(base) == 8
+          assert os.path.isdir(base) and not os.listdir(base), os.listdir(base)
+          os.rmdir(base)
+          print("cleanup primitives: OK")
+          PY
+
           printf 'built: %s\n' "$(basename "${PKGS[0]}")"
 
       - name: Open the window headless
@@ -197,6 +218,10 @@ jobs:
                   data = USERS
               elif action == "set":
                   data = USERS
+              elif action == "reclaimable":
+                  data = {"pacman_kb": 512000, "journal_kb": 300000}
+              elif action == "cleanup":
+                  data = {"freed_kb": 4096}
               elif action in ("enable", "disable"):
                   data = filesystem(request.get("mountpoint", "/"))
               else:

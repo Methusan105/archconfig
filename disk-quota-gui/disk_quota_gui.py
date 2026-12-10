@@ -40,6 +40,60 @@ def on_main(callback):
     GLib.idle_add(lambda: (callback(), False)[1])
 
 
+def path_size_kb(path):
+    """Total size of everything under path, in KiB. Symlinks are not followed."""
+    total = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total // 1024
+
+
+def clear_directory(path):
+    """Delete everything inside path but keep the directory. Returns KiB freed."""
+    freed = 0
+    try:
+        entries = list(os.scandir(path))
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                freed += path_size_kb(entry.path)
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                freed += entry.stat(follow_symlinks=False).st_size // 1024
+                os.unlink(entry.path)
+        except OSError:
+            continue
+    return freed
+
+
+def home_dir():
+    return os.path.expanduser("~")
+
+
+def cache_dir():
+    return os.path.join(home_dir(), ".cache")
+
+
+def trash_dirs():
+    base = os.path.join(home_dir(), ".local", "share", "Trash")
+    return [os.path.join(base, "files"), os.path.join(base, "info")]
+
+
 class HelperError(Exception):
     pass
 
@@ -237,6 +291,205 @@ class LimitDialog(Adw.Dialog):
         )
 
 
+class FreeSpaceDialog(Adw.Dialog):
+    """Where the space went, and the few cleanups that are safe to offer."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.set_title("Free up space")
+        self.set_content_width(560)
+        self.set_content_height(600)
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Rescan")
+        refresh.connect("clicked", lambda *_: self.rescan())
+        header.pack_start(refresh)
+        toolbar.add_top_bar(header)
+
+        page = Adw.PreferencesPage()
+        toolbar.set_content(page)
+
+        self.drive_group = Adw.PreferencesGroup(title="Drive")
+        page.add(self.drive_group)
+
+        self.free_row = Adw.ActionRow(title="Free space")
+        self.free_value = Gtk.Label(label="scanning…")
+        self.free_value.add_css_class("dim-label")
+        self.free_row.add_suffix(self.free_value)
+        self.drive_group.add(self.free_row)
+
+        self.clean_group = Adw.PreferencesGroup(
+            title="Safe to clear",
+            description="These rebuild themselves. Nothing else on the drive is touched.",
+        )
+        page.add(self.clean_group)
+
+        self.clean_rows = {}
+        for key, title, subtitle in (
+            ("trash", "Trash", "Files you already deleted"),
+            ("thumbnails", "Thumbnail cache", "Regenerated as you browse"),
+            ("cache", "App caches", "Everything else in ~/.cache"),
+            ("pacman", "Package cache", "/var/cache/pacman/pkg, keeps the newest version"),
+            ("journal", "System journal", "/var/log/journal, cut back to 200 MiB"),
+        ):
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            size = Gtk.Label(label="—")
+            size.add_css_class("dim-label")
+            row.add_suffix(size)
+            button = Gtk.Button(label="Clear", valign=Gtk.Align.CENTER)
+            button.add_css_class("flat")
+            button.set_sensitive(False)
+            button.connect("clicked", lambda _b, k=key: self.confirm(k))
+            row.add_suffix(button)
+            self.clean_group.add(row)
+            self.clean_rows[key] = {"row": row, "size": size, "button": button, "kb": 0}
+
+        self.folder_group = Adw.PreferencesGroup(
+            title="Largest folders in your home",
+            description="Read-only. Tap one to open it and delete what you no longer need.",
+        )
+        page.add(self.folder_group)
+
+        self.spinner_row = Adw.ActionRow(title="Measuring…")
+        spinner = Gtk.Spinner(valign=Gtk.Align.CENTER)
+        spinner.start()
+        self.spinner_row.add_suffix(spinner)
+        self.folder_rows = [self.spinner_row]
+        self.folder_group.add(self.spinner_row)
+
+        self.set_child(toolbar)
+        self.rescan()
+
+    def rescan(self):
+        for row in self.folder_rows:
+            self.folder_group.remove(row)
+        self.folder_rows = [self.spinner_row]
+        self.folder_group.add(self.spinner_row)
+        self.spinner_row.set_visible(True)
+
+        def work():
+            sizes = {
+                "trash": sum(path_size_kb(path) for path in trash_dirs()),
+                "thumbnails": path_size_kb(os.path.join(cache_dir(), "thumbnails")),
+                "cache": path_size_kb(cache_dir()),
+            }
+            try:
+                sizes.update(self.window.helper.call("reclaimable"))
+                error = None
+            except Exception as exc:
+                error = str(exc)
+            folders = self.largest_folders()
+            on_main(lambda: self.render(folders, sizes, error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def largest_folders(self, limit=6):
+        found = []
+        try:
+            with os.scandir(home_dir()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        found.append((entry.name, path_size_kb(entry.path)))
+        except OSError:
+            return []
+        found.sort(key=lambda item: -item[1])
+        return [item for item in found if item[1]][:limit]
+
+    def render(self, folders, sizes, error):
+        self.folder_group.remove(self.spinner_row)
+        self.folder_rows = []
+        if not folders:
+            row = Adw.ActionRow(title="Nothing to measure")
+            self.folder_group.add(row)
+            self.folder_rows.append(row)
+        for name, kb in folders:
+            row = Adw.ActionRow(title=name, subtitle=human_kb(kb), activatable=True)
+            row.set_tooltip_text(f"Open {os.path.join(home_dir(), name)}")
+            row.connect("activated", lambda _r, n=name: self.open_folder(n))
+            self.folder_group.add(row)
+            self.folder_rows.append(row)
+
+        fs = self.window.fs_state or {}
+        total = fs.get("total_kb") or 0
+        free = fs.get("free_kb") or 0
+        for name in ("success", "warning", "error"):
+            self.free_value.remove_css_class(name)
+        if total:
+            self.free_value.set_text(f"{human_kb(free)} free of {human_kb(total)}")
+            share = free / total
+            if share < 0.05:
+                self.free_value.add_css_class("error")
+            elif share < 0.10:
+                self.free_value.add_css_class("warning")
+        else:
+            self.free_value.set_text("unknown")
+
+        for key in ("pacman", "journal"):
+            if error:
+                self.clean_rows[key]["size"].set_text("unavailable")
+            else:
+                self.clean_rows[key]["size"].set_text(human_kb(sizes.get(f"{key}_kb", 0)))
+        for key in ("trash", "thumbnails", "cache"):
+            self.clean_rows[key]["size"].set_text(human_kb(sizes.get(key, 0)))
+
+        for key, row in self.clean_rows.items():
+            kb = int(sizes.get(key, 0) or 0)
+            row["kb"] = kb
+            row["button"].set_sensitive(kb >= 1024)
+        if error:
+            self.window.toast(error)
+
+    def open_folder(self, name):
+        launcher = Gtk.UriLauncher.new(Gio.File.new_for_path(os.path.join(home_dir(), name)).get_uri())
+        launcher.launch(self, None, None, None)
+
+    def confirm(self, key):
+        row = self.clean_rows[key]
+        dialog = Adw.AlertDialog(
+            heading=f"Clear {row['row'].get_title().lower()}?",
+            body=f"{human_kb(row['kb'])} will be deleted. This cannot be undone.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("clear", "Clear")
+        dialog.set_response_appearance("clear", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _d, response: self.clear(key) if response == "clear" else None)
+        dialog.present(self)
+
+    def clear(self, key):
+        for row in self.clean_rows.values():
+            row["button"].set_sensitive(False)
+
+        def work():
+            try:
+                if key == "trash":
+                    freed = sum(clear_directory(path) for path in trash_dirs())
+                elif key == "thumbnails":
+                    freed = clear_directory(os.path.join(cache_dir(), "thumbnails"))
+                elif key == "cache":
+                    freed = clear_directory(cache_dir())
+                else:
+                    freed = int(self.window.helper.call("cleanup", target=key).get("freed_kb", 0))
+                error = None
+            except Exception as exc:
+                freed, error = 0, str(exc)
+            on_main(lambda: self.cleared(key, freed, error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def cleared(self, key, freed, error):
+        if error:
+            self.window.toast(error)
+        else:
+            self.window.toast(f"Freed {human_kb(freed)} from {self.clean_rows[key]['row'].get_title().lower()}")
+        # Quota usage moves with these deletions, so the window behind it is stale.
+        self.window.reload()
+        self.rescan()
+
+
 class QuotaWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Disk Quotas")
@@ -263,6 +516,9 @@ class QuotaWindow(Adw.ApplicationWindow):
         self.reload_button = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Reload")
         self.reload_button.connect("clicked", lambda *_: self.reload())
         header.pack_start(self.reload_button)
+        self.free_button = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Free up space")
+        self.free_button.connect("clicked", lambda *_: self.open_free_space())
+        header.pack_start(self.free_button)
         about_button = Gtk.Button(icon_name="help-about-symbolic", tooltip_text="About")
         about_button.connect("clicked", lambda *_: self.show_about())
         header.pack_end(about_button)
@@ -338,7 +594,7 @@ class QuotaWindow(Adw.ApplicationWindow):
             application_name="Disk Quotas",
             application_icon="disk-quota-gui",
             developer_name="Methusan105",
-            version="1.0.5",
+            version="1.0.6",
             comments="Per-user disk quotas for GNOME, backed by the Linux quota tools.",
             license_type=Gtk.License.MIT_X11,
         )
@@ -623,6 +879,9 @@ class QuotaWindow(Adw.ApplicationWindow):
         label.add_css_class("caption")
         label.add_css_class(style)
         return label
+
+    def open_free_space(self):
+        FreeSpaceDialog(self).present(self)
 
     def open_limits(self, user):
         if self.fs_state is None or not self.fs_state.get("quota_on"):

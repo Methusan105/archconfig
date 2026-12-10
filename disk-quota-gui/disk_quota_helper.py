@@ -308,6 +308,43 @@ def disable(mountpoint):
     return fs_status(mountpoint)
 
 
+PACMAN_CACHE = "/var/cache/pacman/pkg"
+JOURNAL_DIR = "/var/log/journal"
+
+
+def tree_kb(path):
+    total = 0
+    for root, _dirs, files in os.walk(path, onerror=lambda _exc: None):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                continue
+    return total // 1024
+
+
+def reclaimable():
+    return {"pacman_kb": tree_kb(PACMAN_CACHE), "journal_kb": tree_kb(JOURNAL_DIR)}
+
+
+def cleanup(target):
+    """Only the two caches whose contents are reproducible: packages and logs."""
+    if target == "pacman":
+        before = tree_kb(PACMAN_CACHE)
+        if shutil.which("paccache"):
+            run(["paccache", "-rk1"], check=True, timeout=600)
+        else:
+            run(["pacman", "-Sc", "--noconfirm"], check=True, timeout=600)
+        after = tree_kb(PACMAN_CACHE)
+    elif target == "journal":
+        before = tree_kb(JOURNAL_DIR)
+        run(["journalctl", "--vacuum-size=200M"], check=True, timeout=600)
+        after = tree_kb(JOURNAL_DIR)
+    else:
+        raise Failure(f"unknown cleanup target {target!r}")
+    return {"freed_kb": max(0, before - after), "before_kb": before, "after_kb": after}
+
+
 def status():
     return {
         "tools_installed": tools_installed(),
@@ -331,6 +368,10 @@ def handle(request):
         return enable(mountpoint)
     if action == "disable":
         return disable(mountpoint)
+    if action == "reclaimable":
+        return reclaimable()
+    if action == "cleanup":
+        return cleanup(request.get("target"))
     if action == "install":
         install_tools()
         return status()
