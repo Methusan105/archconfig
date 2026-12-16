@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Mouse Keyboard Clicker
+Comment=Auto clicker with a key combo trigger
+Exec=mouse-keyboard-clicker
+Icon=input-mouse
+Terminal=false
+Categories=Utility;Accessibility;
