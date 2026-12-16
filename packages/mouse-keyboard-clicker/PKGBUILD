@@ -1,0 +1,32 @@
+# Maintainer: Methusan105 <methusan105@users.noreply.github.com>
+pkgname=mouse-keyboard-clicker
+pkgver=2.1.0
+pkgrel=1
+pkgdesc="Auto clicker whose key combo trigger also works inside games on Wayland"
+arch=('any')
+url="https://github.com/Methusan105/archconfig"
+license=('Unlicense')
+depends=('python' 'pyside6' 'python-evdev')
+optdepends=('python-pynput: global hotkeys and the trigger key (AUR or pip)')
+install="$pkgname.install"
+source=('main.pyw'
+        'mouse-keyboard-clicker.sh'
+        'mouse-keyboard-clicker.desktop'
+        '60-clicker-input.rules'
+        'uinput.conf'
+        'LICENSE')
+sha256sums=('SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP')
+
+package() {
+  install -Dm644 main.pyw "$pkgdir/usr/share/$pkgname/main.pyw"
+  install -Dm755 mouse-keyboard-clicker.sh "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 mouse-keyboard-clicker.desktop "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 60-clicker-input.rules "$pkgdir/usr/lib/udev/rules.d/60-clicker-input.rules"
+  install -Dm644 uinput.conf "$pkgdir/usr/lib/modules-load.d/uinput.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

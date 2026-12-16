@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       package_name:
-        description: 'AUR package name (e.g. spotify, ryujinx-canary)'
+        description: 'Package name: an AUR name, or a folder under packages/ (e.g. spotify, mouse-keyboard-clicker)'
         required: true
         type: string
 
@@ -42,14 +42,21 @@ jobs:
           set -Eeuo pipefail
 
           if ! printf '%s' "$PKG" | grep -Eq '^[A-Za-z0-9@._+-]+$'; then
-            echo "::error::'$PKG' is not a valid AUR package name"
+            echo "::error::'$PKG' is not a valid package name"
             exit 1
           fi
 
           cat > /tmp/build.sh <<'SCRIPT'
           set -Eeuo pipefail
 
-          git clone --depth=1 "https://aur.archlinux.org/${PKG}.git" "${HOME}/${PKG}"
+          # A package kept in this repository (packages/<name>) is built from
+          # its own PKGBUILD; every other name is fetched from the AUR.
+          if [ -d "${WORKSPACE}/packages/${PKG}" ]; then
+            echo "--- building ${PKG} from packages/${PKG}"
+            cp -a "${WORKSPACE}/packages/${PKG}" "${HOME}/${PKG}"
+          else
+            git clone --depth=1 "https://aur.archlinux.org/${PKG}.git" "${HOME}/${PKG}"
+          fi
           cd "${HOME}/${PKG}"
 
           # Repository-supplied fixups, one file per package, run inside the AUR
