@@ -1,13 +1,15 @@
 # Maintainer: Methusan105 <methusan105@users.noreply.github.com>
 pkgname=mouse-keyboard-clicker
 pkgver=2.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Auto clicker whose key combo trigger also works inside games on Wayland"
 arch=('any')
 url="https://github.com/Methusan105/archconfig"
 license=('Unlicense')
-depends=('python' 'pyside6' 'python-evdev')
-optdepends=('python-pynput: global hotkeys and the trigger key (AUR or pip)')
+depends=('python')
+optdepends=('pyside6: the Qt toolkit the window is drawn with'
+            'python-evdev: kernel level key and mouse injection (uinput)'
+            'python-pynput: global hotkeys, the trigger key and the X11 fallback')
 install="$pkgname.install"
 source=('main.pyw'
         'mouse-keyboard-clicker.sh'

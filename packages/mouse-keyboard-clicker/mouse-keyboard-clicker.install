@@ -1,13 +1,15 @@
 post_install() {
   cat <<'MESSAGE'
-Mouse Keyboard Clicker: the keys and clicks it sends are injected through
-/dev/uinput, so your user has to be allowed to open it.
+Mouse Keyboard Clicker needs three Python modules that are not packaged for
+Arch here: pyside6, evdev and pynput. If the window fails to open or the
+trigger does nothing, install them with:
+
+  pip install --break-system-packages pyside6 evdev pynput
+
+The keys and clicks are injected through /dev/uinput, so your user also has to
+be allowed to open it:
 
   sudo usermod -aG input "$USER"     # then log out and back in
-
-Until you do, the app still runs but the combo trigger cannot press anything.
-The global hotkeys and the trigger key need pynput, which is not in the Arch
-repos:  pip install --break-system-packages pynput
 MESSAGE
 }
 
