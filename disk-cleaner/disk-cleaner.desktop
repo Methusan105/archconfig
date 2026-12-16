@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Disk Cleaner
+Comment=Find out where the space went and clear the things that come back on their own
+Exec=disk-cleaner
+Icon=disk-cleaner
+Terminal=false
+Categories=System;
+Keywords=disk;space;clean;cache;storage;cleaner;
+StartupNotify=true

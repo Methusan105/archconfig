@@ -1,0 +1,198 @@
+name: Build disk-cleaner
+
+# Builds the cache-cleaning window in the cloud instead of on the desktop, the
+# same way disk-quota-gui is built. The interesting checks are here rather than
+# in the packaging: this window deletes files, so the tree walking and the
+# browser/app discovery get exercised before anything is published.
+#
+# Dispatch it with 'publish' to attach the package to the 'mr' release and fold
+# it into methurepos.db.
+
+on:
+  push:
+    paths:
+      - 'disk-cleaner/**'
+      - '.github/workflows/disk-cleaner.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Attach the package to the mr release and update methurepos.db'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: >-
+          pacman -Syu --noconfirm --needed git sudo python polkit
+          desktop-file-utils libxml2 github-cli pacman-contrib
+
+      - name: Create the builder user
+        run: |
+          set -Eeuo pipefail
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/10-builder
+
+      - name: Check the sources before building
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd disk-cleaner
+
+          python -m compileall -q disk_cleaner.py disk_cleaner_helper.py
+          desktop-file-validate disk-cleaner.desktop
+          xmllint --noout io.github.methusan105.DiskCleaner.policy
+
+          # The helper answers a measurement request without root.
+          python disk_cleaner_helper.py status \
+            | python -c 'import json,sys; d=json.load(sys.stdin); assert "pacman_kb" in d and "journal_kb" in d'
+
+      - name: Build the package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          cp -a "$GITHUB_WORKSPACE/disk-cleaner" /home/builder/
+          chown -R builder:builder /home/builder/disk-cleaner
+
+          cat > /tmp/build.sh <<'SCRIPT'
+          set -Eeuo pipefail
+          cd "${HOME}/disk-cleaner"
+          makepkg -s --noconfirm
+          SCRIPT
+
+          chmod 755 /tmp/build.sh
+          su builder -c "bash /tmp/build.sh"
+
+      - name: Install it and exercise the deletion primitives
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mapfile -t PKGS < <(find /home/builder/disk-cleaner -maxdepth 1 -name '*.pkg.tar.zst')
+          if [ ${#PKGS[@]} -eq 0 ]; then
+            echo "::error::makepkg produced no package"
+            exit 1
+          fi
+
+          pacman -U --noconfirm "${PKGS[@]}"
+
+          test -x /usr/bin/disk-cleaner
+          test -x /usr/lib/disk-cleaner/disk_cleaner_helper
+          desktop-file-validate /usr/share/applications/disk-cleaner.desktop
+
+          POLICY=/usr/share/polkit-1/actions/io.github.methusan105.DiskCleaner.policy
+          HELPER=$(xmllint --xpath \
+            'string(//action[@id="io.github.methusan105.DiskCleaner.manage"]/annotate[@key="org.freedesktop.policykit.exec.path"])' \
+            "$POLICY")
+          echo "polkit runs: $HELPER"
+          test -x "$HELPER"
+
+          # This window deletes by walking trees. Prove it measures a tree, empties
+          # it without removing the directory, and finds browser profiles by shape
+          # rather than by any name baked into the code.
+          python3 - <<'PY'
+          import importlib.util, os, tempfile
+          from importlib.machinery import SourceFileLoader
+
+          loader = SourceFileLoader("dc", "/usr/bin/disk-cleaner")
+          app = importlib.util.module_from_spec(importlib.util.spec_from_loader("dc", loader))
+          loader.exec_module(app)
+
+          base = tempfile.mkdtemp()
+          os.makedirs(os.path.join(base, "a", "b"))
+          with open(os.path.join(base, "a", "b", "x"), "wb") as handle:
+              handle.write(b"0" * 8192)
+          assert app.path_size_kb(base) == 8, app.path_size_kb(base)
+          assert app.clear_directory(base) == 8
+          assert os.path.isdir(base) and not os.listdir(base), os.listdir(base)
+          os.rmdir(base)
+
+          home = tempfile.mkdtemp()
+          profile = os.path.join(home, ".config", "BraveSoftware", "Brave-Browser", "Default")
+          os.makedirs(os.path.join(profile, "IndexedDB"))
+          os.makedirs(os.path.join(profile, "GPUCache"))
+          with open(os.path.join(profile, "IndexedDB", "s"), "wb") as handle:
+              handle.write(b"0" * 4096)
+          os.environ["HOME"] = home
+          found = app.browser_profiles()
+          assert found == [profile], found
+          assert app.browser_data_kb(app.BROWSER_SITE_DATA) == 4, app.browser_data_kb(app.BROWSER_SITE_DATA)
+          print("cleaner primitives: OK")
+          PY
+
+          printf 'built: %s\n' "$(basename "${PKGS[0]}")"
+
+      - name: Open the window headless
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          gtk4-broadwayd --port 8098 -u /tmp/broadway-cleaner.sock :6 >/tmp/broadway.log 2>&1 &
+          BROADWAY=$!
+          trap 'kill $BROADWAY 2>/dev/null || true' EXIT
+          sleep 2
+
+          GDK_BACKEND=broadway BROADWAY_DISPLAY=:6 timeout 10 disk-cleaner >/tmp/cleaner.log 2>&1 || true
+
+          cat /tmp/cleaner.log
+          if grep -qE 'Traceback|CRITICAL' /tmp/cleaner.log; then
+            echo "::error::the window reported a crash or a critical warning"
+            exit 1
+          fi
+
+      - name: Attach to the release and refresh the database
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mapfile -t RAW_FILES < <(find /home/builder/disk-cleaner -maxdepth 1 -name '*.pkg.tar.zst')
+          PKG_FILES=()
+          for f in "${RAW_FILES[@]}"; do
+            clean="$(printf '%s' "$f" | tr ':' '.')"
+            [ "$f" = "$clean" ] || mv -f "$f" "$clean"
+            PKG_FILES+=("$clean")
+          done
+
+          gh release upload mr "${PKG_FILES[@]}" \
+            --repo "${{ github.repository }}" --clobber
+
+          install -d /tmp/db
+          gh release download mr \
+            --repo "${{ github.repository }}" \
+            --pattern 'methurepos.db*' --dir /tmp/db --clobber || true
+
+          repo-add -q /tmp/db/methurepos.db.tar.gz "${PKG_FILES[@]}"
+
+          rm -f /tmp/db/methurepos.db
+          cp -f /tmp/db/methurepos.db.tar.gz /tmp/db/methurepos.db
+
+          gh release upload mr /tmp/db/methurepos.db /tmp/db/methurepos.db.tar.gz \
+            --repo "${{ github.repository }}" --clobber
+
+          for f in "${PKG_FILES[@]}"; do
+            gh release view mr --repo "${{ github.repository }}" --json assets \
+              --jq '.assets[].name' | grep -qx "$(basename "$f")" \
+              || { echo "::error::$(basename "$f") is in the database but missing from the release"; exit 1; }
+          done
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: disk-cleaner-package
+          path: /home/builder/disk-cleaner/*.pkg.tar.zst
+          if-no-files-found: error

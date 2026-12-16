@@ -1,6 +1,6 @@
 # Maintainer: Methusan105 <methusan105@users.noreply.github.com>
 pkgname=disk-quota-gui
-pkgver=1.0.9
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="GNOME window for per-user disk quotas on ext4 and XFS"
 arch=('any')
@@ -17,8 +17,8 @@ source=('disk_quota_gui.py'
         'io.github.methusan105.DiskQuota.policy'
         'LICENSE')
 
-sha256sums=('dc3eacaa070b9786631806810ce30b0b97ef78b35584ad0a67fa2081bb5caf04'
-            '0340f805a472e99b6f9addef2166d5e329b3b6c3aed17d20a43688e6fe79b6fd'
+sha256sums=('57d81e127a92d752d434998f1475764e01361ff6926c35e6f5f1548af05456e8'
+            '00b06448dbf58955765d1bce452200dca0500e1aa12b23eeaed926a80d9f3446'
             '438a01ee52bb0a662d97b222c4ad9ac94e9b2daa1f9beb8a1d468f6ad0e91854'
             'c378524a7a2cb05afe2ac9aaa4816d6d1dd31e0df3274f072a7b3e9f4d543510'
             'dd892d2fef5b2e6a26d75780959492e8cea4cec8ee108d57562805d5d1d563e4'
