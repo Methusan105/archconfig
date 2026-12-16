@@ -1,21 +1,24 @@
 name: MethuRepo - Sync Database
 
-# Regenerates methurepos.db from the packages attached to the 'mr' release.
+# Reconciles methurepos.db with the packages attached to the 'mr' release.
 #
-# This replaces the old "add packages" and "remove packages" workflows: they
-# were the same reconciliation in two directions, and both hand-maintained the
-# difference between the database and the release assets. A database rebuilt
-# from the assets cannot drift from them, so the diff logic is gone.
-#
-# This downloads every package in the release (several GB), so it is the repair
-# tool for when the database is suspect. The routine path is build-package.yml,
-# which adds the package it just built and uploads the database with it.
+# The two are compared, not rebuilt. The database is read, the release's asset
+# list is read, and only the difference is acted on: an entry whose package file
+# is gone is removed, and a package the database does not know - or knows at an
+# older version - is downloaded and added. A database that already matches the
+# release costs two API calls and no downloads, so this is the routine
+# reconciliation, not a several-GB repair.
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# Shares the publisher lock with the workflows that write the same database.
+concurrency:
+  group: methurepo-publish
+  cancel-in-progress: false
 
 jobs:
   sync:
@@ -27,70 +30,270 @@ jobs:
       - name: Install tools
         run: pacman -Syu --noconfirm --needed github-cli pacman-contrib
 
-      - name: Download the release packages
+      - name: Fetch the database and the release asset list
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -Eeuo pipefail
 
-          mkdir -p /tmp/pkgs
+          install -d /tmp/db
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.db*' --dir /tmp/db --clobber
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.files*' --dir /tmp/db --clobber || true
 
-          gh release view mr --repo "${{ github.repository }}" --json assets \
-            --jq '.assets[].name' | grep '\.pkg\.tar\.zst$' > /tmp/assets.txt || true
-
-          COUNT=$(wc -l < /tmp/assets.txt)
-          echo "packages attached to the release: $COUNT"
-          if [ "$COUNT" -eq 0 ]; then
-            echo "::error::release 'mr' has no package assets"
+          if [ ! -f /tmp/db/methurepos.db.tar.gz ]; then
+            echo "::error::the 'mr' release has no methurepos.db.tar.gz"
             exit 1
           fi
 
-          while IFS= read -r asset; do
-            [ -n "$asset" ] || continue
-            gh release download mr --repo "${{ github.repository }}" \
-              --pattern "$asset" --dir /tmp/pkgs --clobber
-          done < /tmp/assets.txt
+          gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' | grep '\.pkg\.tar\.zst$' | sort > /tmp/assets.txt || true
 
-      - name: Rebuild the database from those packages
+          if [ ! -s /tmp/assets.txt ]; then
+            # Without this the comparison would see every entry as orphaned and
+            # delete the whole database.
+            echo "::error::the 'mr' release lists no package assets"
+            exit 1
+          fi
+          echo "package files on the release: $(wc -l < /tmp/assets.txt)"
+
+      - name: Compare the database with the release
+        id: plan
+        shell: bash
         run: |
           set -Eeuo pipefail
 
-          cd /tmp/pkgs
-          rm -f methurepos.db methurepos.db.tar.gz
+          cat > /tmp/db-entries.sh <<'SCRIPT'
+          set -Eeuo pipefail
 
-          shopt -s nullglob
-          pkgs=( *.pkg.tar.zst )
-          echo "adding ${#pkgs[@]} packages to a fresh database"
+          # "<name><TAB><version><TAB><filename>" for every entry in a repo-add
+          # database. repo-add names entries after "$pkgname-$pkgver", so the
+          # version and the file are read from the entry instead of the path.
+          db=$1
+          out=$2
 
-          # --prevent-downgrade because a superseded package is still attached
-          # to the release (stream-game-installer ships 5.0.3 and 5.4.0), and glob
-          # order must not decide which version the database ends up with.
-          # --remove deletes the files once they are in the database; these are
-          # temporary downloads, so nothing else needs them.
-          repo-add -q -p --remove methurepos.db.tar.gz "${pkgs[@]}"
+          : > "$out"
+          while IFS= read -r desc; do
+            mapfile -t lines < <(tar -xOzf "$db" "$desc")
+            name=''
+            version=''
+            filename=''
+            for ((i = 0; i < ${#lines[@]}; i++)); do
+              case ${lines[i]} in
+                %NAME%) name=${lines[i + 1]} ;;
+                %VERSION%) version=${lines[i + 1]} ;;
+                %FILENAME%) filename=${lines[i + 1]} ;;
+              esac
+            done
+            [ -n "$name" ] && printf '%s\t%s\t%s\n' "$name" "$version" "$filename"
+          done < <(tar -tzf "$db" | grep '/desc$' || true) > "$out"
+          SCRIPT
+          chmod 755 /tmp/db-entries.sh
 
-          # repo-add leaves methurepos.db as a symlink to the tarball, and cp
-          # refuses to write a file onto its own symlink ("are the same file"),
-          # so the symlink goes before the copyable file is written.
-          rm -f methurepos.db
-          cp -f methurepos.db.tar.gz methurepos.db
+          /tmp/db-entries.sh /tmp/db/methurepos.db.tar.gz /tmp/entries.tsv
+          echo "entries in the database: $(wc -l < /tmp/entries.tsv)"
 
-          echo "database entries: $(tar -tzf methurepos.db.tar.gz | grep -c '/desc$')"
+          cat > /tmp/compare.sh <<'SCRIPT'
+          set -Eeuo pipefail
 
-      - name: Upload the database
+          # Works out the difference between the database's entries and the
+          # package files the release carries.
+          #
+          #   $1  name<TAB>version<TAB>filename, from the database
+          #   $2  package filenames attached to the release
+          #   $3  names to drop from the database
+          #   $4  package filenames to download and add
+          entries=$1
+          assets=$2
+          remove_out=$3
+          add_out=$4
+          work=$(mktemp -d)
+
+          # A release filename is "$pkgname-$pkgver-$pkgrel-$arch.pkg.tar.zst"
+          # and a pkgver may not contain a dash, so the fields come off the end.
+          # Comparing filenames both ways keeps epochs honest: a release name
+          # writes "1:1.3.12" as "1.1.3.12", so the version in the database is
+          # read the same way instead of from %VERSION%.
+          asset_row() {
+            local file=$1
+            local base=${file%.pkg.tar.zst}
+            base=${base%-*}
+            local rel=${base##*-}
+            base=${base%-*}
+            printf '%s\t%s-%s\t%s\n' "${base%-*}" "${base##*-}" "$rel" "$file"
+          }
+
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            asset_row "$asset"
+          done < "$assets" > "$work/assets.tsv"
+
+          : > "$remove_out"
+          : > "$add_out"
+
+          {
+            cut -f1 "$entries"
+            cut -f1 "$work/assets.tsv"
+          } | sort -u > "$work/names.txt"
+
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+
+            db_file=$(awk -F'\t' -v n="$name" '$1 == n {print $3; exit}' "$entries")
+
+            # The best version the release carries for this name. A release can
+            # hold several (stream-game-installer ships 5.0.3 and 5.4.0), and an
+            # entry for the older one is not what the database should serve.
+            best=''
+            best_version=''
+            while IFS=$'\t' read -r a_name a_version a_file; do
+              [ "$a_name" = "$name" ] || continue
+              if [ -z "$best" ]; then
+                best=$a_file
+                best_version=$a_version
+              elif [ "$(vercmp "$a_version" "$best_version")" = "1" ]; then
+                best=$a_file
+                best_version=$a_version
+              fi
+            done < "$work/assets.tsv"
+
+            if [ -z "$db_file" ]; then
+              # Nothing in the database for this name: add the best file, and
+              # remove the entry outright if it claims a name with no file.
+              if [ -n "$best" ]; then
+                printf '%s\n' "$best" >> "$add_out"
+              elif awk -F'\t' -v n="$name" '$1 == n {found = 1} END {exit !found}' "$entries"; then
+                printf '%s\n' "$name" >> "$remove_out"
+              fi
+              continue
+            fi
+
+            db_version=$(asset_row "$db_file" | cut -f2)
+
+            if ! grep -qxF "$db_file" "$assets"; then
+              if [ -z "$best" ]; then
+                printf '%s\n' "$name" >> "$remove_out"
+              elif [ "$(vercmp "$best_version" "$db_version")" = "-1" ]; then
+                # Only an older file is left, and repo-add -p will not lower a
+                # version by itself: the entry goes first, the file second.
+                printf '%s\n' "$name" >> "$remove_out"
+                printf '%s\n' "$best" >> "$add_out"
+              else
+                # repo-add replaces the entry for this name, so swapping the
+                # file it points at needs no separate removal.
+                printf '%s\n' "$best" >> "$add_out"
+              fi
+              continue
+            fi
+
+            if [ "$(vercmp "$best_version" "$db_version")" = "1" ]; then
+              printf '%s\n' "$best" >> "$add_out"
+            fi
+          done < "$work/names.txt"
+          SCRIPT
+          chmod 755 /tmp/compare.sh
+
+          /tmp/compare.sh /tmp/entries.tsv /tmp/assets.txt /tmp/remove.txt /tmp/add.txt
+
+          echo "entries to remove: $(wc -l < /tmp/remove.txt)"
+          sed 's/^/  - /' /tmp/remove.txt
+          echo "packages to add: $(wc -l < /tmp/add.txt)"
+          sed 's/^/  + /' /tmp/add.txt
+
+          echo "changes=$(cat /tmp/remove.txt /tmp/add.txt | wc -l)" >> "$GITHUB_OUTPUT"
+
+          {
+            echo '### Database sync'
+            echo
+            echo "- entries in the database: $(wc -l < /tmp/entries.tsv)"
+            echo "- package files on the release: $(wc -l < /tmp/assets.txt)"
+            echo "- entries to remove: $(wc -l < /tmp/remove.txt)"
+            echo "- packages to add: $(wc -l < /tmp/add.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the entries whose package is gone
+        if: steps.plan.outputs.changes != '0'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [ ! -s /tmp/remove.txt ]; then
+            echo "nothing to remove"
+            exit 0
+          fi
+
+          mapfile -t names < /tmp/remove.txt
+          repo-remove /tmp/db/methurepos.db.tar.gz "${names[@]}"
+          echo "removed ${#names[@]} entry(ies)"
+
+      - name: Add the packages the database is missing
+        if: steps.plan.outputs.changes != '0'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -Eeuo pipefail
 
-          # repo-add regenerates the file database alongside the package one;
-          # publishing only half of the pair leaves pacman -F reading a stale
-          # list of who owns what.
-          assets=(/tmp/pkgs/methurepos.db /tmp/pkgs/methurepos.db.tar.gz)
-          if [ -f /tmp/pkgs/methurepos.files.tar.gz ]; then
-            rm -f /tmp/pkgs/methurepos.files
-            cp -f /tmp/pkgs/methurepos.files.tar.gz /tmp/pkgs/methurepos.files
-            assets+=(/tmp/pkgs/methurepos.files /tmp/pkgs/methurepos.files.tar.gz)
+          if [ ! -s /tmp/add.txt ]; then
+            echo "nothing to add"
+            exit 0
           fi
 
-          gh release upload mr "${assets[@]}" --repo "${{ github.repository }}" --clobber
+          install -d /tmp/dl
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            echo "fetching $asset"
+            gh release download mr --repo "$GITHUB_REPOSITORY" \
+              --pattern "$asset" --dir /tmp/dl --clobber
+          done < /tmp/add.txt
+
+          mapfile -t files < <(find /tmp/dl -name '*.pkg.tar.zst')
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::no package file was downloaded for the entries to add"
+            exit 1
+          fi
+
+          # -p: a superseded package is still attached to the release and an
+          # older file for a name the database already has must not win.
+          repo-add -q -p /tmp/db/methurepos.db.tar.gz "${files[@]}"
+          echo "added ${#files[@]} package(s)"
+
+      - name: Publish the database
+        if: steps.plan.outputs.changes != '0'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+
+          before=$(wc -l < /tmp/entries.tsv)
+          after=$(tar -tzf /tmp/db/methurepos.db.tar.gz | grep -c '/desc$')
+          echo "database entries: $before -> $after"
+
+          if [ "$after" -eq 0 ]; then
+            echo "::error::refusing to publish an empty database"
+            exit 1
+          fi
+
+          # repo-add and repo-remove leave methurepos.db as a symlink to the
+          # tarball, and cp refuses to write a file onto its own symlink, so the
+          # flat copyable files are written from scratch.
+          rm -f /tmp/db/methurepos.db /tmp/db/methurepos.files
+          cp -f /tmp/db/methurepos.db.tar.gz /tmp/db/methurepos.db
+
+          assets=(/tmp/db/methurepos.db /tmp/db/methurepos.db.tar.gz)
+          if [ -f /tmp/db/methurepos.files.tar.gz ]; then
+            cp -f /tmp/db/methurepos.files.tar.gz /tmp/db/methurepos.files
+            assets+=(/tmp/db/methurepos.files /tmp/db/methurepos.files.tar.gz)
+          fi
+
+          gh release upload mr "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+          {
+            echo
+            echo "- entries after: $after"
+            echo "- removed: $(wc -l < /tmp/remove.txt)"
+            echo "- added: $(wc -l < /tmp/add.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
