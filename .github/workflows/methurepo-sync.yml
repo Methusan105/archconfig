@@ -68,6 +68,11 @@ jobs:
           # --remove deletes the files once they are in the database; these are
           # temporary downloads, so nothing else needs them.
           repo-add -q -p --remove methurepos.db.tar.gz "${pkgs[@]}"
+
+          # repo-add leaves methurepos.db as a symlink to the tarball, and cp
+          # refuses to write a file onto its own symlink ("are the same file"),
+          # so the symlink goes before the copyable file is written.
+          rm -f methurepos.db
           cp -f methurepos.db.tar.gz methurepos.db
 
           echo "database entries: $(tar -tzf methurepos.db.tar.gz | grep -c '/desc$')"
@@ -78,6 +83,14 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          gh release upload mr \
-            /tmp/pkgs/methurepos.db /tmp/pkgs/methurepos.db.tar.gz \
-            --repo "${{ github.repository }}" --clobber
+          # repo-add regenerates the file database alongside the package one;
+          # publishing only half of the pair leaves pacman -F reading a stale
+          # list of who owns what.
+          assets=(/tmp/pkgs/methurepos.db /tmp/pkgs/methurepos.db.tar.gz)
+          if [ -f /tmp/pkgs/methurepos.files.tar.gz ]; then
+            rm -f /tmp/pkgs/methurepos.files
+            cp -f /tmp/pkgs/methurepos.files.tar.gz /tmp/pkgs/methurepos.files
+            assets+=(/tmp/pkgs/methurepos.files /tmp/pkgs/methurepos.files.tar.gz)
+          fi
+
+          gh release upload mr "${assets[@]}" --repo "${{ github.repository }}" --clobber
