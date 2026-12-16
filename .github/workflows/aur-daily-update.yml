@@ -1,0 +1,392 @@
+name: MethuRepo - Daily AUR Update
+
+# Checks the AUR packages this repository ships against what the 'mr' release
+# carries, and rebuilds the ones that are behind.
+#
+# The list is .github/aur-packages.txt. For every name on it the AUR checkout is
+# fetched, the same patches/<name>.sh hook as build-package.yml is applied, and
+# the resulting version is compared with methurepos.db. Only a genuinely newer
+# version is built, and everything that was built goes out together with a
+# refreshed database, so the repository can never advertise a version that is
+# not attached to the release.
+#
+# Packages are not signed - methurepos is used with SigLevel = Optional.
+
+on:
+  schedule:
+    # 03:17 UTC, early morning in Oslo. GitHub runs schedules in UTC.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: 'AUR packages to check instead of .github/aur-packages.txt (space separated)'
+        required: false
+        type: string
+      force:
+        description: 'Rebuild even when the database already has that version'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# build-package.yml and stream-game-installer.yml publish to the same release
+# and rewrite the same database. Sharing this group means two repo-add runs can
+# never interleave and lose each other's entries.
+concurrency:
+  group: methurepo-publish
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    container:
+      image: archlinux:base-devel
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      FORCE: ${{ inputs.force || 'false' }}
+      EXTRA_PACKAGES: ${{ inputs.packages }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed git sudo github-cli gnupg curl pacman-contrib
+
+      - name: Create the builder user
+        run: |
+          set -Eeuo pipefail
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/10-builder
+
+      - name: Download the current database
+        id: db
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          install -d /tmp/db
+          # The database is the record of everything the repository carries, so
+          # failing to fetch it is fatal: publishing a database built without it
+          # would drop every package that is already there.
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.db*' --dir /tmp/db --clobber
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.files*' --dir /tmp/db --clobber || true
+
+          cat > /tmp/db-versions.sh <<'SCRIPT'
+          set -Eeuo pipefail
+
+          # Turns a repo-add database into "<package><TAB><version>" lines.
+          # repo-add names entries after "$pkgname-$pkgver", so the version is
+          # read from %VERSION% instead of being parsed out of the path.
+          db=$1
+          out=$2
+
+          : > "$out"
+          while IFS= read -r desc; do
+            mapfile -t lines < <(tar -xOzf "$db" "$desc")
+            name=''
+            version=''
+            for ((i = 0; i < ${#lines[@]}; i++)); do
+              case ${lines[i]} in
+                %NAME%) name=${lines[i + 1]} ;;
+                %VERSION%) version=${lines[i + 1]} ;;
+              esac
+            done
+            [ -n "$name" ] && [ -n "$version" ] && printf '%s\t%s\n' "$name" "$version"
+          done < <(tar -tzf "$db" | grep '/desc$' || true) > "$out"
+          SCRIPT
+          chmod 755 /tmp/db-versions.sh
+
+          if [ ! -f /tmp/db/methurepos.db.tar.gz ]; then
+            echo "::error::the 'mr' release has no methurepos.db.tar.gz to compare against"
+            exit 1
+          fi
+
+          /tmp/db-versions.sh /tmp/db/methurepos.db.tar.gz /tmp/db-versions.tsv
+
+          entries=$(wc -l < /tmp/db-versions.tsv)
+          echo "packages already in the repository: $entries"
+          if [ "$entries" -eq 0 ]; then
+            echo "::error::methurepos.db.tar.gz on the 'mr' release holds no entries"
+            exit 1
+          fi
+          echo "entries=$entries" >> "$GITHUB_OUTPUT"
+
+      - name: Read the packages that should be tracked
+        id: wanted
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [ -n "$EXTRA_PACKAGES" ]; then
+            # A space separated override from a manual run, split on purpose.
+            # shellcheck disable=SC2086
+            printf '%s\n' $EXTRA_PACKAGES > /tmp/wanted.txt
+          else
+            sed -e 's/#.*//' -e 's/[[:space:]]//g' .github/aur-packages.txt \
+              | { grep -v '^$' || true; } > /tmp/wanted.txt
+          fi
+
+          if [ ! -s /tmp/wanted.txt ]; then
+            echo "::error::no AUR packages to check - .github/aur-packages.txt is empty"
+            exit 1
+          fi
+
+          while IFS= read -r pkg; do
+            if ! printf '%s' "$pkg" | grep -Eq '^[A-Za-z0-9@._+-]+$'; then
+              echo "::error::'$pkg' is not a valid AUR package name"
+              exit 1
+            fi
+          done < /tmp/wanted.txt
+
+          echo "checking $(wc -l < /tmp/wanted.txt) package(s): $(paste -sd' ' /tmp/wanted.txt)"
+
+      - name: Work out which packages are behind
+        id: plan
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          cat > /tmp/aur-version.sh <<'SCRIPT'
+          set -Eeuo pipefail
+
+          # Prints the version a build would produce: the AUR checkout with this
+          # repository's patch hook applied, read back through makepkg so epoch,
+          # pkgver() and pkgrel all resolve exactly as they will in the build.
+          pkg=$1
+          workspace=$2
+
+          rm -rf "$HOME/aur/$pkg"
+          git clone --depth=1 --quiet "https://aur.archlinux.org/${pkg}.git" "$HOME/aur/$pkg"
+          cd "$HOME/aur/$pkg"
+
+          if [ -f "$workspace/patches/${pkg}.sh" ]; then
+            # Patch output goes to stderr - stdout is parsed as the version.
+            . "$workspace/patches/${pkg}.sh" >&2
+          fi
+
+          makepkg --printsrcinfo > /tmp/srcinfo.txt
+
+          # makepkg indents every .SRCINFO line, and the pkgbase block comes
+          # first, so the first match of each key is the package version.
+          field() {
+            awk -v key="$1" '
+              { line = $0; sub(/^[[:space:]]+/, "", line) }
+              index(line, key " = ") == 1 { sub("^" key " = ", "", line); print line; exit }
+            ' /tmp/srcinfo.txt
+          }
+
+          ver=$(field pkgver)
+          rel=$(field pkgrel)
+          epoch=$(field epoch)
+
+          [ -n "$ver" ] || { echo "no pkgver in .SRCINFO" >&2; exit 1; }
+          printf '%s\n' "${epoch:+$epoch:}${ver}-${rel:-1}"
+          SCRIPT
+          chmod 755 /tmp/aur-version.sh
+
+          : > /tmp/plan.tsv
+          : > /tmp/summary.md
+          printf '| package | repository | AUR | action |\n| --- | --- | --- | --- |\n' > /tmp/summary.md
+
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+
+            if ! aur_version=$(su builder -c "HOME=/home/builder bash /tmp/aur-version.sh '$pkg' '$GITHUB_WORKSPACE'" 2>/tmp/aur.err | tail -n 1); then
+              echo "::warning::could not read the AUR version of $pkg"
+              sed -n '1,5p' /tmp/aur.err
+              printf '| %s | ? | ? | check failed |\n' "$pkg" >> /tmp/summary.md
+              continue
+            fi
+
+            if [ -z "$aur_version" ]; then
+              echo "::warning::$pkg reported no version, skipping it this run"
+              printf '| %s | ? | ? | no version |\n' "$pkg" >> /tmp/summary.md
+              continue
+            fi
+
+            repo_version=$(awk -F'\t' -v n="$pkg" '$1 == n {print $2; exit}' /tmp/db-versions.tsv)
+
+            if [ -z "$repo_version" ]; then
+              action=add
+            elif [ "$FORCE" = "true" ]; then
+              action=rebuild
+            elif [ "$(vercmp "$aur_version" "$repo_version")" = "1" ]; then
+              action=update
+            else
+              action=current
+            fi
+
+            printf '| %s | %s | %s | %s |\n' "$pkg" "${repo_version:--}" "$aur_version" "$action" >> /tmp/summary.md
+
+            if [ "$action" != current ]; then
+              printf '%s\t%s\t%s\t%s\n' "$pkg" "${repo_version:--}" "$aur_version" "$action" >> /tmp/plan.tsv
+            fi
+          done < /tmp/wanted.txt
+
+          cat /tmp/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+          packages=$(cut -f1 /tmp/plan.tsv | paste -sd' ' -)
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "to build: ${packages:-nothing}"
+
+      - name: Build the packages that are behind
+        if: steps.plan.outputs.packages != ''
+        shell: bash
+        run: |
+          # Not -e: one AUR package that no longer builds must not stop the
+          # others from being published. The failures are reported at the end.
+          set -uo pipefail
+
+          cat > /tmp/aur-build.sh <<'SCRIPT'
+          set -Eeuo pipefail
+
+          pkg=$1
+          workspace=$2
+
+          # The check step already left a patched checkout behind; recreate it
+          # the same way if this build was forced past that step.
+          if [ ! -d "$HOME/aur/$pkg" ]; then
+            bash /tmp/aur-version.sh "$pkg" "$workspace" > /dev/null
+          fi
+
+          cd "$HOME/aur/$pkg"
+          makepkg -s --noconfirm
+          SCRIPT
+          chmod 755 /tmp/aur-build.sh
+
+          install -d /tmp/out/packages
+          : > /tmp/build-failed.txt
+
+          while IFS=$'\t' read -r pkg repo_version aur_version action; do
+            [ -n "$pkg" ] || continue
+            echo "=== $action $pkg ($repo_version -> $aur_version)"
+
+            if ! su builder -c "HOME=/home/builder bash /tmp/aur-build.sh '$pkg' '$GITHUB_WORKSPACE'"; then
+              echo "::error::building $pkg failed"
+              echo "$pkg" >> /tmp/build-failed.txt
+              continue
+            fi
+
+            mapfile -t built < <(find "/home/builder/aur/$pkg" -maxdepth 1 -type f -name '*.pkg.tar.zst')
+            if [ ${#built[@]} -eq 0 ]; then
+              echo "::error::makepkg produced no package for $pkg"
+              echo "$pkg" >> /tmp/build-failed.txt
+              continue
+            fi
+
+            cp -f "${built[@]}" /tmp/out/packages/
+          done < /tmp/plan.tsv
+
+          # A GitHub release asset cannot carry a colon, so an epoch would leave
+          # a filename the release cannot store: spotify-1:1.3.12.2781-1 has to
+          # become spotify-1.1.3.12.2781-1. repo-add records the name it is
+          # given, so the rename has to happen before the database is written.
+          shopt -s nullglob
+          for f in /tmp/out/packages/*.pkg.tar.zst; do
+            clean=${f//:/.}
+            if [ "$f" != "$clean" ]; then
+              echo "epoch in filename: $(basename "$f") -> $(basename "$clean")"
+              mv -f "$f" "$clean"
+            fi
+          done
+          shopt -u nullglob
+
+          echo "built $(find /tmp/out/packages -name '*.pkg.tar.zst' | wc -l) package file(s)"
+
+      - name: Publish the packages and refresh the database
+        if: steps.plan.outputs.packages != ''
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if ! compgen -G "/tmp/out/packages/*.pkg.tar.zst" > /dev/null; then
+            echo "::warning::nothing was built, so the release is left alone"
+            exit 0
+          fi
+
+          work=$(mktemp -d)
+          install -d "$work/packages" "$work/db"
+
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.db*' --dir "$work/db" --clobber
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.files*' --dir "$work/db" --clobber || true
+
+          cp -f /tmp/out/packages/*.pkg.tar.zst "$work/packages/"
+
+          before=$(wc -l < /tmp/db-versions.tsv)
+          repo-add -q "$work/db/methurepos.db.tar.gz" "$work"/packages/*.pkg.tar.zst
+
+          after=$(tar -tzf "$work/db/methurepos.db.tar.gz" | grep -c '/desc$')
+          if [ "$after" -lt "$before" ]; then
+            echo "::error::the rebuilt database holds $after entries, fewer than the $before it started with"
+            exit 1
+          fi
+
+          # repo-add replaces methurepos.db with a symlink to the tarball, so it
+          # has to go before the flat copyable file is written.
+          rm -f "$work/db/methurepos.db" "$work/db/methurepos.files"
+          cp -f "$work/db/methurepos.db.tar.gz" "$work/db/methurepos.db"
+          if [ -f "$work/db/methurepos.files.tar.gz" ]; then
+            cp -f "$work/db/methurepos.files.tar.gz" "$work/db/methurepos.files"
+          fi
+
+          # Every package this run rebuilt has to be in the database at least at
+          # the version that was built - a database lagging the release is a
+          # repository that offers nothing new.
+          /tmp/db-versions.sh "$work/db/methurepos.db.tar.gz" /tmp/new-versions.tsv
+          while IFS=$'\t' read -r pkg repo_version aur_version action; do
+            [ -n "$pkg" ] || continue
+            recorded=$(awk -F'\t' -v n="$pkg" '$1 == n {print $2; exit}' /tmp/new-versions.tsv)
+            if [ -z "$recorded" ]; then
+              echo "::error::$pkg was built but is missing from the new database"
+              exit 1
+            fi
+            if [ "$(vercmp "$recorded" "$aur_version")" = "-1" ]; then
+              echo "::error::$pkg is recorded as $recorded after a $action from $repo_version, older than the $aur_version that was built"
+              exit 1
+            fi
+          done < /tmp/plan.tsv
+
+          assets=("$work"/packages/*.pkg.tar.zst "$work/db/methurepos.db" "$work/db/methurepos.db.tar.gz")
+          if [ -f "$work/db/methurepos.files" ]; then assets+=("$work/db/methurepos.files"); fi
+          if [ -f "$work/db/methurepos.files.tar.gz" ]; then assets+=("$work/db/methurepos.files.tar.gz"); fi
+
+          gh release upload mr "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+          # The database is only useful if every filename it records is really
+          # on the release; check what was uploaded before calling it done.
+          gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' > /tmp/release-assets.txt
+          for f in "${assets[@]}"; do
+            if ! grep -qx "$(basename "$f")" /tmp/release-assets.txt; then
+              echo "::error::$(basename "$f") was not uploaded to the release"
+              exit 1
+            fi
+          done
+
+          echo "published ${#assets[@]} file(s); the database now holds $after packages"
+
+      - name: Report build failures
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          if [ -s /tmp/build-failed.txt ]; then
+            {
+              echo
+              echo '### Packages that failed to build'
+              echo
+              sed 's/^/- /' /tmp/build-failed.txt
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::$(wc -l < /tmp/build-failed.txt) package(s) failed to build; everything else was published"
+            exit 1
+          fi

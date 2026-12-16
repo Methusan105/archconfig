@@ -1,0 +1,51 @@
+# AUR packages this repository ships from the AUR.
+#
+# Every name here is checked once a day by .github/workflows/aur-daily-update.yml.
+# A name is rebuilt only when the AUR version is newer than the version
+# methurepos.db already carries, so adding a line is all it takes to start
+# tracking a package. One name per line; '#' starts a comment. Use the pkgbase:
+# a split package's other outputs (cubeb-docs from cubeb) have no AUR checkout
+# of their own, and the build produces them along with the base package anyway.
+
+# Installed by setup.sh and kept in the repository for a reinstall.
+brave-origin-bin
+galaxybudsclient-bin
+preload
+yay
+
+# The AUR package alone does not build, or lags upstream: patches/<name>.sh is
+# applied before makepkg, exactly as build-package.yml does it.
+freesmlauncher
+helium-browser-bin
+ryujinx-canary
+spotify
+
+# Not tracked on purpose:
+#
+#   opennow, frame-bin
+#     This repository carries its own PKGBUILD for both (PKGBUILD opennow,
+#     PKGBUILD frame ffmpeg) and builds them by hand; rebuilding from the AUR
+#     would throw those changes away.
+#
+#   qt5-webengine, qt5-location, qt5-webchannel
+#     Hours of compilation - bump them by hand when Qt 5 matters.
+#
+# Everything the database carries and the AUR still has, ready to switch on:
+#
+# aeryth
+# archclean
+# bluetooth-bitrate-manager
+# debtap
+# eden
+# electron-nightly-bin
+# electron43-bin
+# electron44-bin
+# ffmpeg-ui
+# geforce-infinity-bin
+# geogebra-6-electron
+# limusic-bin
+# localsend-bin
+# nomacs
+# speedtest++
+# stremio
+# vscodium-bin

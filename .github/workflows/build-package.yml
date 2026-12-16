@@ -15,6 +15,13 @@ on:
 permissions:
   contents: write
 
+# Shares the publisher lock with the other workflows that write methurepos.db:
+# they all rewrite the same database on the same release, and two repo-add runs
+# at once would drop each other's entries.
+concurrency:
+  group: methurepo-publish
+  cancel-in-progress: false
+
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
