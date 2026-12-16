@@ -68,6 +68,10 @@ jobs:
           # --remove deletes the files once they are in the database; these are
           # temporary downloads, so nothing else needs them.
           repo-add -q -p --remove methurepos.db.tar.gz "${pkgs[@]}"
+
+          # repo-add leaves methurepos.db as a symlink to the tarball, so the
+          # copyable file has to be a real file of its own before it is written.
+          rm -f methurepos.db
           cp -f methurepos.db.tar.gz methurepos.db
 
           echo "database entries: $(tar -tzf methurepos.db.tar.gz | grep -c '/desc$')"
