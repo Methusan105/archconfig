@@ -1,12 +1,12 @@
 # Maintainer: Methusan105 <methusan105@users.noreply.github.com>
 pkgname=stream-game-installer
-pkgver=5.23.35
+pkgver=5.23.36
 pkgrel=1
 pkgdesc="Zero-cache game archiver and direct-stream installer"
 arch=('x86_64')
 url="https://github.com/Methusan105/archconfig"
 license=('MIT')
-depends=('curl' 'gtk4' 'webkit2gtk-4.1')
+depends=('curl' 'gtk4')
 makedepends=('gcc' 'nlohmann-json' 'pkgconf')
 options=('!debug')
 
@@ -15,17 +15,15 @@ source=('pack_game.cpp'
         'ui.hpp'
         'launcher_html.hpp'
         'gui_gtk.cpp'
-        'gui_webview.cpp'
         'game_installer_launcher'
         'stream-installer.desktop'
         'LICENSE')
 
-sha256sums=('ac4e4fdd8da7b0638725e5f2bcc64274135141ee12bbc06f4ae6d1906ed5290a'
-            'c4a9167a785241dc1050a9a51d8540beeb5b2aa152cafe937772e4e559758ca5'
+sha256sums=('2e1fdea1da51b3d51fc09039665ac11a095e9edd8c8cdd0bd01551c1d77e42cd'
+            '7ca04c0358c5356bb65786daeb71e6a15d2d4a2513a7f21888526f7f26f71292'
             'c397bd50514159a46db193b755207c046d87a0d1678eccfae5d63098c12a5ca7'
             '2a3d15b4f731825207270bab7eed230eb2e47f570bb7e7380dcc30909d387112'
             'aa864fbf5b6a33dba0d66891cba04748dccc0b1a919cef024227bc0cb07e352a'
-            '9918c4898e618bbc9bd4c7ca2ebc77ce675fcb1b8d7cc363a47847bddfe82c8e'
             '2247a4ab739b0cc39d2891a68e0e7a75807218f427f85cf06e53b81a50d52478'
             '7c1da4b2fa68065b2602987f94c6ddf742a81b56f47456d9bf6368228ff90d41'
             '31352c710ce288f48e18e5ab221bf44cc3ce59c8cd349eb61a57fce70ff563fc')
@@ -35,10 +33,9 @@ build() {
     pack_game.cpp -o pack_game ${LDFLAGS:-}
 
   g++ -std=c++17 -O3 -flto -DNDEBUG -Wall -Wextra ${CPPFLAGS:-} -DHAVE_GTK4 \
-    $(pkg-config --cflags gtk4) $(pkg-config --cflags webkit2gtk-4.1) \
-    -DHAVE_WEBVIEW \
-    stream_install.cpp gui_gtk.cpp gui_webview.cpp -o stream_install ${LDFLAGS:-} \
-    $(pkg-config --libs gtk4) $(pkg-config --libs webkit2gtk-4.1) -lcurl -pthread
+    $(pkg-config --cflags gtk4) \
+    stream_install.cpp gui_gtk.cpp -o stream_install ${LDFLAGS:-} \
+    $(pkg-config --libs gtk4) -lcurl -pthread
 }
 
 check() {

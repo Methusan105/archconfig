@@ -41,7 +41,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kVersion = "5.23.35";
+constexpr const char* kVersion = "5.23.36";
 constexpr const char* kApiBase = "https://api.github.com";
 constexpr size_t kChunkSize = 512 * 1024;
 constexpr size_t kRingCapacity = 64;
@@ -2735,7 +2735,7 @@ int main(int argc, char* argv[]) {
                       << "--status [DIR]   report what is installed there, what is applied, and\n"
                       << "                 whether a transfer is running or was interrupted\n"
                       << "--ui             serve the launcher on 127.0.0.1\n"
-                      << "--gui            the GTK window (default when a display is present)\n"
+                      << "--gui            the GTK window instead of the browser page\n"
                       << "--repo OWNER/NAME  repository whose releases are listed\n"
                       << "--connections N  parallel range connections per part (default 1). Only\n"
                       << "                 helps when one connection is being throttled.\n"
@@ -2761,9 +2761,6 @@ int main(int argc, char* argv[]) {
     }
 
     // With no arguments: a window if one can be drawn, the browser otherwise.
-    if (args.empty() && !ask_install && !ui_mode) {
-        if (run_page_window(ui_repo) == 0) return 0;
-    }
     if (webview_mode) {
         if (run_page_window(ui_repo) != 0) {
             std::cerr << "  this build has no WebKit window; use --ui" << std::endl;
