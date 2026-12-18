@@ -667,11 +667,14 @@ std::string ask(const std::string& prompt) {
 int run_menu(const std::string& repo, int port) {
     while (true) {
         std::cout << "\n  Stream Game Installer " << kVersion << "\n"
-                  << "  1  Install or update by streaming\n"
-                  << "  2  Pack a game folder into parts\n"
-                  << "  3  Open the launcher window (browser)\n"
+                  << "  1  Open the launcher window\n"
+                  << "  2  Pack a game folder into split parts\n"
+                  << "  3  Pack an update - one patch per base version\n"
+                  << "  4  Install or update by streaming (terminal)\n"
+                  << "  5  Check whether a game has an update\n"
+                  << "  6  Pack every update in a folder, in order\n"
                   << "  0  Quit\n"
-                  << "\n  Choose [1-3]: " << std::flush;
+                  << "\n  Choose [1-6, Enter for the window]: " << std::flush;
         std::string choice;
         if (!std::getline(std::cin, choice)) return 0;
         while (!choice.empty() && (choice.back() == '\r')) choice.pop_back();
@@ -679,11 +682,7 @@ int run_menu(const std::string& repo, int port) {
 
         if (choice == "0") return 0;
         if (choice == "1") {
-            const std::string source = ask("  Release URL or manifest path: ");
-            if (source.empty()) continue;
-            const std::string folder = ask("  Install folder: ");
-            if (folder.empty()) continue;
-            do_install(source, folder);
+            run_ui(repo, port);
         } else if (choice == "2") {
             const std::string folder = ask("  Game folder: ");
             if (folder.empty()) continue;
@@ -691,10 +690,17 @@ int run_menu(const std::string& repo, int port) {
             if (out.empty()) continue;
             const std::string size = ask("  Part size in MB [2000]: ");
             do_pack(folder, out, size.empty() ? 2000 : std::atoi(size.c_str()));
-        } else if (choice == "3") {
-            run_ui(repo, port);
+        } else if (choice == "4") {
+            const std::string source = ask("  Release URL or manifest path: ");
+            if (source.empty()) continue;
+            const std::string folder = ask("  Install folder: ");
+            if (folder.empty()) continue;
+            do_install(source, folder);
+        } else if (choice == "3" || choice == "5" || choice == "6") {
+            std::cout << "  that one lives in the Linux launcher for now; this build does the "
+                      << "window, packing a game and installing" << std::endl;
         } else {
-            std::cout << "  unknown choice\n";
+            std::cout << "  unknown choice" << std::endl;
         }
     }
 }
