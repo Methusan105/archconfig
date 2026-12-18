@@ -2455,6 +2455,8 @@ void serve_client(int fd, const std::string& method, const std::string& path,
     respond(400, "text/plain", "not found");
 }
 
+int run_gtk_window(const std::string& repo);
+
 // One Ctrl-C asks the running transfers to stop; a second one quits the launcher.
 volatile sig_atomic_t g_launcher_interrupts = 0;
 void on_launcher_interrupt(int) { g_launcher_interrupts = g_launcher_interrupts + 1; }
@@ -2614,6 +2616,7 @@ int main(int argc, char* argv[]) {
     bool check_only = false;
     bool force_reinstall = false;
     bool ui_mode = false;
+    bool gui_mode = false;
     bool ask_install = false;
     bool status_mode = false;
     int ui_port = kDefaultUiPort;
@@ -2635,6 +2638,10 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--ui") {
             ui_mode = true;
+            continue;
+        }
+        if (arg == "--gui") {
+            gui_mode = true;
             continue;
         }
         if (arg == "--repair") {
@@ -2679,7 +2686,8 @@ int main(int argc, char* argv[]) {
                       << "                 parts holding the missing or wrong-sized ones\n"
                       << "--status [DIR]   report what is installed there, what is applied, and\n"
                       << "                 whether a transfer is running or was interrupted\n"
-                      << "--ui             serve the launcher on 127.0.0.1 (default)\n"
+                      << "--ui             serve the launcher on 127.0.0.1\n"
+                      << "--gui            the GTK window (default when a display is present)\n"
                       << "--repo OWNER/NAME  repository whose releases are listed\n"
                       << "--connections N  parallel range connections per part (default 1). Only\n"
                       << "                 helps when one connection is being throttled.\n"
@@ -2704,6 +2712,17 @@ int main(int argc, char* argv[]) {
         return print_install_status(fs::absolute(expand_tilde(args.empty() ? "." : args.front())));
     }
 
+    // With no arguments: a window if one can be drawn, the browser otherwise.
+    if (args.empty() && !ask_install && !ui_mode) {
+        if (run_gtk_window(ui_repo) == 0) return 0;
+    }
+    if (gui_mode) {
+        if (run_gtk_window(ui_repo) != 0) {
+            std::cerr << "  this build has no GTK window; use --ui for the browser" << std::endl;
+            return 1;
+        }
+        return 0;
+    }
     if (ui_mode || (args.empty() && !ask_install)) {
         return run_launcher_ui(ui_repo, ui_port);
     }
