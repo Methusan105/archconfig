@@ -79,7 +79,21 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.34"
+# Windows PowerShell 5.1 is a different runtime: .NET Framework typing, culture-bound
+# conversions and its own HttpClient quirks, which is where "cannot convert value"
+# comes from. Everything here is tested on PowerShell 7, so say that plainly instead
+# of failing somewhere in the middle of an install.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Host ""
+    Write-Host "  This needs PowerShell 7 (pwsh), not Windows PowerShell $($PSVersionTable.PSVersion)."
+    Write-Host "  Install it once with:  winget install --id Microsoft.PowerShell"
+    Write-Host "  Then run:              pwsh -File GameInstaller.ps1"
+    Write-Host ""
+    exit 1
+}
+
+
+$script:Version = "5.23.35"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
