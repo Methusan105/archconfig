@@ -1,4 +1,4 @@
-// GitHub Release Uploader Pro
+// GitHub Release Download/Uploader
 // C++17 + wxWidgets (WebKit2GTK web UI) + libcurl.
 //
 // Elements are uploaded over N parallel HTTP/1.1 connections and the UI shows
@@ -43,8 +43,8 @@ using SteadyClock = std::chrono::steady_clock;
 
 namespace {
 
-const char* kAppDirName = "github-release-uploader";
-const char* kUserAgent = "GitHub-Release-Uploader-Pro/1.2.0";
+const char* kAppDirName = "github-release-download-uploader";
+const char* kUserAgent = "GitHub-Release-Download-Uploader/1.3.0";
 const char* kApiBase = "https://api.github.com";
 const char* kUploadBase = "https://uploads.github.com";
 const char* kApiVersion = "2022-11-28";
@@ -88,12 +88,27 @@ std::string ConfigDir() {
   return base + "/" + kAppDirName;
 }
 
-std::string ConfigPath() { return ConfigDir() + "/config.json"; }
+std::string LegacyConfigDir() {
+  const char* xdg = std::getenv("XDG_CONFIG_HOME");
+  std::string base = (xdg && *xdg) ? xdg : HomeDir() + "/.config";
+  return base + "/github-release-uploader";
+}
+
+std::string ConfigPath() {
+  const std::string current = ConfigDir() + "/config.json";
+  struct stat st;
+  if (::stat(current.c_str(), &st) != 0) {
+    const std::string legacy = LegacyConfigDir() + "/config.json";
+    if (::stat(legacy.c_str(), &st) == 0) return legacy;
+  }
+  return current;
+}
 
 struct Config {
   std::string token;
   std::string repo;
   std::string tag;
+  std::string dest;
   int workers = 8;
 };
 
@@ -107,6 +122,7 @@ Config LoadConfig() {
   c.repo = j.value("repo", "");
   c.tag = j.value("tag", "");
   c.workers = std::clamp(j.value("workers", 8), 1, kMaxWorkers);
+  c.dest = j.value("dest", std::string());
   return c;
 }
 
@@ -120,6 +136,7 @@ void SaveConfig(const Config& c) {
   j["repo"] = c.repo;
   j["tag"] = c.tag;
   j["workers"] = c.workers;
+  j["dest"] = c.dest;
   {
     std::ofstream out(tmp, std::ios::trunc);
     if (!out) return;
@@ -725,6 +742,394 @@ class Engine : public std::enable_shared_from_this<Engine> {
   std::atomic<bool> done_{false};
 };
 
+// -------------------------------------------------------------- download ---
+
+struct DownloadItem {
+  long long id = 0;
+  std::string name;
+  long long size = 0;
+};
+
+struct DXfer {
+  int id = 0;
+  std::string name;
+  std::string finalPath;
+  std::string partPath;
+  uint64_t total = 0;
+  uint64_t got = 0;
+  double speed = 0.0;
+  CURL* handle = nullptr;
+  curl_slist* headerList = nullptr;
+  std::ofstream file;
+  long code = 0;
+  int attempt = 0;
+  std::deque<std::pair<SteadyClock::time_point, uint64_t>> samples;
+};
+
+struct DownloadRequest {
+  std::string token;
+  std::string repo;
+  std::string tag;
+  std::string dest;
+  std::vector<DownloadItem> items;
+  int workers = 8;
+};
+
+size_t WriteToFile(char* data, size_t size, size_t nmemb, void* userp) {
+  auto* x = static_cast<DXfer*>(userp);
+  const size_t len = size * nmemb;
+  x->file.write(data, static_cast<std::streamsize>(len));
+  if (!x->file) return 0;
+  x->got += len;
+  return len;
+}
+
+class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
+ public:
+  explicit DownloadEngine(DownloadRequest req) : req_(std::move(req)) {}
+
+  void Start() {
+    auto self = shared_from_this();
+    std::thread([self]() { self->Run(); }).detach();
+  }
+  void RunBlocking() { Run(); }
+  void Cancel() { cancel_ = true; }
+  bool done() const { return done_; }
+  int finished() const { return finished_; }
+  int failed() const { return failed_; }
+
+ private:
+  bool SameSize(const std::string& path, uint64_t expect) const {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) return false;
+    return static_cast<uint64_t>(st.st_size) == expect;
+  }
+
+  size_t ExistingSize(const std::string& path) const {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) return 0;
+    return static_cast<size_t>(st.st_size);
+  }
+
+  void Run() {
+    std::string tag = req_.tag;
+    std::string repo = req_.repo;
+    PostLog("Resolving release " + (tag.empty() ? std::string("latest") : tag) + " \u2026");
+    json meta;
+    if (tag.empty()) {
+      HttpResponse r = HttpRequest("GET",
+                                   std::string(kApiBase) + "/repos/" + repo + "/releases/latest",
+                                   req_.token);
+      meta = json::parse(r.body, nullptr, false);
+      if (meta.is_object() && meta.contains("tag_name")) tag = meta["tag_name"].get<std::string>();
+    } else {
+      meta = FetchRelease(repo, tag, req_.token, nullptr);
+    }
+    if (meta.is_discarded() || !meta.is_object() || !meta.contains("assets")) {
+      PostError("Could not resolve release " + (tag.empty() ? repo : tag) + ".");
+      done_ = true;
+      Emit({{"kind", "dldone"}, {"msg", "Download failed"}, {"failed", true}});
+      return;
+    }
+
+    std::map<long long, json> byId;
+    for (const auto& a : meta["assets"])
+      if (a.contains("id")) byId[a.value("id", 0LL)] = a;
+
+    std::string dest = req_.dest;
+    if (dest.empty()) dest = HomeDir() + "/Nedlastinger";
+    ::mkdir(dest.c_str(), 0755);
+
+    std::deque<DXfer*> queue;
+    for (const auto& item : req_.items) {
+      auto it = byId.find(item.id);
+      if (it == byId.end()) {
+        PostLog("Asset " + item.name + " is not on " + tag + " anymore, skipping.", "warn");
+        continue;
+      }
+      auto* x = new DXfer();
+      x->id = ++nextId_;
+      x->name = it->second.value("name", item.name);
+      x->total = static_cast<uint64_t>(it->second.value("size", 0LL));
+      x->finalPath = dest + "/" + x->name;
+      x->partPath = x->finalPath + ".part";
+      if (SameSize(x->finalPath, x->total)) {
+        PostLog("Already downloaded: " + x->name, "ok");
+        totalBytes_ += x->total;
+        completedBytes_ += x->total;
+        ++finished_;
+        delete x;
+        continue;
+      }
+      totalBytes_ += x->total;
+      remainingIds_[x] = item.id;
+      queue.push_back(x);
+    }
+    if (queue.empty()) {
+      done_ = true;
+      Emit({{"kind", "dldone"},
+            {"msg", finished_ > 0 ? "Everything was already downloaded" : "Nothing selected"},
+            {"failed", false}});
+      return;
+    }
+    PostLog("Downloading " + std::to_string(queue.size()) + " asset(s), " +
+                FormatSize(static_cast<double>(totalBytes_)) +
+                (completedBytes_ ? " (" + FormatSize(static_cast<double>(completedBytes_)) +
+                                       " already on disk)" : std::string()) +
+                ", " + std::to_string(req_.workers) + " parallel connections, into " + dest,
+            "info");
+
+    CURLM* multi = curl_multi_init();
+    curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, static_cast<long>(req_.workers));
+    curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS, static_cast<long>(req_.workers));
+
+    double aggregate = 0.0;
+    auto lastTick = SteadyClock::now();
+    while ((!queue.empty() || !active_.empty()) && !cancel_) {
+      StartQueued(multi, queue);
+      int running = 0;
+      curl_multi_perform(multi, &running);
+      int msgs = 0;
+      while (CURLMsg* msg = curl_multi_info_read(multi, &msgs)) {
+        if (msg->msg == CURLMSG_DONE) Finish(multi, msg->easy_handle, msg->data.result);
+      }
+      if (!queue.empty() || !active_.empty()) curl_multi_poll(multi, nullptr, 0, 100, nullptr);
+
+      auto now = SteadyClock::now();
+      const double dt = std::chrono::duration<double>(now - lastTick).count();
+      if (dt >= kProgressTickMs / 1000.0) {
+        aggregate = Tick(now, aggregate);
+        lastTick = now;
+      }
+    }
+
+    for (auto& kv : active_) {
+      curl_multi_remove_handle(multi, kv.first);
+      curl_easy_cleanup(kv.first);
+      delete kv.second;
+    }
+    active_.clear();
+    curl_multi_cleanup(multi);
+    for (DXfer* x : queue) delete x;
+
+    done_ = true;
+    if (cancel_) {
+      Emit({{"kind", "dldone"}, {"msg", "Download cancelled"}, {"failed", true}});
+      return;
+    }
+    if (failed_ == 0) {
+      const std::string msg = std::to_string(finished_) + " asset(s) downloaded to " + dest;
+      PostLog(msg, "ok");
+      Emit({{"kind", "dldone"}, {"msg", msg}, {"failed", false}});
+    } else {
+      const std::string msg =
+          std::to_string(failed_) + " download(s) failed, " + std::to_string(finished_) + " ok";
+      PostLog(msg, "err");
+      Emit({{"kind", "dldone"}, {"msg", msg}, {"failed", true}});
+    }
+  }
+
+  void StartQueued(CURLM* multi, std::deque<DXfer*>& queue) {
+    while (!queue.empty() && active_.size() < static_cast<size_t>(req_.workers) && !cancel_) {
+      DXfer* x = queue.front();
+      queue.pop_front();
+      if (!StartXfer(multi, x)) {
+        delete x;
+        ++failed_;
+      }
+    }
+  }
+
+  bool StartXfer(CURLM* multi, DXfer* x) {
+    const std::string url = std::string(kApiBase) + "/repos/" + req_.repo + "/releases/assets/" +
+                            std::to_string(remainingIds_[x]);
+    const size_t have = ExistingSize(x->partPath);
+    x->got = have;
+
+    x->file.close();
+    x->file.clear();
+    x->file.open(x->partPath, have > 0 ? (std::ios::binary | std::ios::app) : std::ios::binary);
+    if (!x->file) {
+      PostLog("Cannot write " + x->partPath, "err");
+      return false;
+    }
+
+    CURL* h = curl_easy_init();
+    if (!h) return false;
+    curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, ("Authorization: Bearer " + req_.token).c_str());
+    headers = curl_slist_append(headers, "Accept: application/octet-stream");
+    headers = curl_slist_append(headers, (std::string("X-GitHub-Api-Version: ") + kApiVersion).c_str());
+    headers = curl_slist_append(headers, (std::string("User-Agent: ") + kUserAgent).c_str());
+    headers = curl_slist_append(headers, "Expect:");
+
+    curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, WriteToFile);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, x);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(h, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(h, CURLOPT_BUFFERSIZE, 256L * 1024L);
+    curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 90L);
+    if (have > 0 && have < x->total)
+      curl_easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(have));
+
+    x->handle = h;
+    x->headerList = headers;
+    if (curl_multi_add_handle(multi, h) != CURLM_OK) {
+      curl_slist_free_all(headers);
+      curl_easy_cleanup(h);
+      x->handle = nullptr;
+      return false;
+    }
+    active_[h] = x;
+    Emit({{"kind", "dlqueued"},
+          {"id", x->id},
+          {"name", x->name},
+          {"total", static_cast<double>(x->total)}});
+    return true;
+  }
+
+  void Finish(CURLM* multi, CURL* handle, CURLcode rc) {
+    auto it = active_.find(handle);
+    if (it == active_.end()) return;
+    DXfer* x = it->second;
+    active_.erase(it);
+    curl_multi_remove_handle(multi, handle);
+    long code = 0;
+    curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &code);
+    x->code = code;
+    curl_slist_free_all(x->headerList);
+    x->headerList = nullptr;
+    curl_easy_cleanup(handle);
+    x->handle = nullptr;
+    x->file.close();
+
+    const bool sizeOk = x->total == 0 || x->got >= x->total;
+    if (rc == CURLE_OK && (code == 200 || code == 206 || code == 0) && sizeOk) {
+      ::rename(x->partPath.c_str(), x->finalPath.c_str());
+      completedBytes_ += x->total;
+      ++finished_;
+      Emit({{"kind", "dlfile"}, {"id", x->id}, {"name", x->name}});
+      PostLog("Downloaded " + x->name + " (" + FormatSize(static_cast<double>(x->total)) + ")", "ok");
+      delete x;
+      return;
+    }
+
+    ++failed_;
+    std::string why = rc != CURLE_OK ? curl_easy_strerror(rc)
+                                     : "HTTP " + std::to_string(code);
+    if (rc == CURLE_OK && !sizeOk)
+      why = "incomplete (" + FormatSize(static_cast<double>(x->got)) + " of " +
+            FormatSize(static_cast<double>(x->total)) + ")";
+    Emit({{"kind", "dlfile"}, {"id", x->id}, {"name", x->name}});
+    PostLog("Failed " + x->name + " (" + why + ")", "err");
+    delete x;
+  }
+
+  double Tick(SteadyClock::time_point now, double previous) {
+    uint64_t inFlight = 0;
+    for (auto& kv : active_) {
+      DXfer* x = kv.second;
+      x->samples.emplace_back(now, x->got);
+      while (x->samples.size() > 1 &&
+             std::chrono::duration<double>(now - x->samples.front().first).count() > 3.0)
+        x->samples.pop_front();
+      const auto& oldest = x->samples.front();
+      const double window = std::chrono::duration<double>(now - oldest.first).count();
+      double rate = 0.0;
+      if (window > 0.05 && x->got >= oldest.second)
+        rate = static_cast<double>(x->got - oldest.second) / window;
+      x->speed = x->speed <= 0.0 ? rate : x->speed * 0.7 + rate * 0.3;
+      inFlight += x->got;
+
+      const double pct =
+          x->total ? 100.0 * static_cast<double>(x->got) / static_cast<double>(x->total) : 0.0;
+      const double remaining = static_cast<double>(x->total > x->got ? x->total - x->got : 0);
+      const double eta = x->speed > 1.0 ? remaining / x->speed : -1.0;
+      Emit({{"kind", "dlprogress"},
+            {"id", x->id},
+            {"name", x->name},
+            {"pct", std::round(pct * 10.0) / 10.0},
+            {"speed", FormatSpeed(x->speed)},
+            {"eta", FormatEta(eta)}});
+    }
+
+    const bool busy = !active_.empty();
+    const double doneBytes = static_cast<double>(completedBytes_) + static_cast<double>(inFlight);
+    batchSamples_.emplace_back(now, static_cast<uint64_t>(doneBytes));
+    while (batchSamples_.size() > 1 &&
+           std::chrono::duration<double>(now - batchSamples_.front().first).count() > 3.0)
+      batchSamples_.pop_front();
+    const auto& oldest = batchSamples_.front();
+    const double window = std::chrono::duration<double>(now - oldest.first).count();
+    double windowSpeed = 0.0;
+    if (window > 0.05 && doneBytes >= static_cast<double>(oldest.second))
+      windowSpeed = (doneBytes - static_cast<double>(oldest.second)) / window;
+    double shown = busy ? previous * 0.6 + windowSpeed * 0.4 : previous * 0.3;
+
+    const double pctOverall =
+        totalBytes_ ? 100.0 * doneBytes / static_cast<double>(totalBytes_) : 0.0;
+    const double left = totalBytes_ ? static_cast<double>(totalBytes_) - doneBytes : 0.0;
+    Emit({{"kind", "dlaggregate"},
+          {"speed", FormatSpeed(shown)},
+          {"eta", FormatEta(shown > 1.0 ? left / shown : -1.0)},
+          {"done", FormatSize(doneBytes)},
+          {"total", FormatSize(static_cast<double>(totalBytes_))},
+          {"active", static_cast<int>(active_.size())}});
+    Emit({{"kind", "dloverall"}, {"pct", std::round(pctOverall * 10.0) / 10.0}});
+    return shown;
+  }
+
+  DownloadRequest req_;
+  std::map<CURL*, DXfer*> active_;
+  std::map<DXfer*, long long> remainingIds_;
+  std::deque<std::pair<SteadyClock::time_point, uint64_t>> batchSamples_;
+  uint64_t totalBytes_ = 0;
+  uint64_t completedBytes_ = 0;
+  int nextId_ = 0;
+  int finished_ = 0;
+  int failed_ = 0;
+  std::atomic<bool> cancel_{false};
+  std::atomic<bool> done_{false};
+};
+
+void LoadReleasesAsync(Config cfg) {
+  std::thread([cfg]() {
+    HttpResponse r = HttpRequest(
+        "GET", std::string(kApiBase) + "/repos/" + cfg.repo + "/releases?per_page=100", cfg.token);
+    json arr = json::parse(r.body, nullptr, false);
+    if (r.code != 200 || !arr.is_array()) {
+      std::string why = r.err.empty() ? ("HTTP " + std::to_string(r.code)) : r.err;
+      PostError("Could not list releases (" + why + ").");
+      return;
+    }
+    json list = json::array();
+    for (const auto& rel : arr) {
+      if (!rel.is_object()) continue;
+      json assets = json::array();
+      if (rel.contains("assets") && rel["assets"].is_array()) {
+        for (const auto& a : rel["assets"]) {
+          assets.push_back({{"id", a.value("id", 0LL)},
+                            {"name", a.value("name", std::string())},
+                            {"size", a.value("size", 0LL)}});
+        }
+      }
+      list.push_back({{"tag", rel.value("tag_name", std::string())},
+                      {"name", rel.value("name", std::string())},
+                      {"draft", rel.value("draft", false)},
+                      {"prerelease", rel.value("prerelease", false)},
+                      {"assets", assets}});
+    }
+    Emit({{"kind", "releases"}, {"data", list}});
+    PostLog("Loaded " + std::to_string(list.size()) + " release(s) from " + cfg.repo + ".");
+  }).detach();
+}
+
 // ------------------------------------------------------------ asset lists ---
 
 void LoadAssetsAsync(Config cfg) {
@@ -789,7 +1194,7 @@ class FileCollector : public wxDirTraverser {
 class MainFrame : public wxFrame {
  public:
   MainFrame()
-      : wxFrame(nullptr, wxID_ANY, "GitHub Release Uploader Pro", wxDefaultPosition,
+      : wxFrame(nullptr, wxID_ANY, "GitHub Release Download/Uploader", wxDefaultPosition,
                 wxSize(1180, 840)) {
     g_frame = this;
     SetSink();
@@ -815,6 +1220,9 @@ class MainFrame : public wxFrame {
           web_->RunScriptAsync(
               "window.wx.postMessage('SELFTEST:' + JSON.stringify({ready: typeof handleEvent, "
               "session: document.getElementById('sess-txt').textContent, "
+              "download: typeof startDownload, "
+              "releases: typeof loadReleases, "
+              "dlPage: !!document.getElementById('page-download'), "
               "tokenSaved: document.getElementById('token').value.length > 0, "
               "workers: document.getElementById('workers').value, "
               "combined: document.querySelector('.stat-cap').textContent}));");
@@ -850,6 +1258,7 @@ class MainFrame : public wxFrame {
           {"token", cfg.token},
           {"repo", cfg.repo},
           {"tag", cfg.tag},
+          {"dest", cfg.dest},
           {"workers", cfg.workers}});
     if (!cfg.token.empty()) {
       CheckToken(cfg);
@@ -917,6 +1326,7 @@ class MainFrame : public wxFrame {
       saved.repo = p.value("repo", saved.repo);
       saved.tag = p.value("tag", saved.tag);
       saved.workers = std::clamp(p.value("workers", saved.workers), 1, kMaxWorkers);
+      saved.dest = p.value("dest", saved.dest);
       const std::string typed = p.value("token", "");
       if (p.value("persist", true)) saved.token = typed;
       SaveConfig(saved);
@@ -966,6 +1376,7 @@ class MainFrame : public wxFrame {
       cfg.repo = p.value("repo", "");
       cfg.tag = p.value("tag", "");
       cfg.workers = std::clamp(p.value("workers", 8), 1, kMaxWorkers);
+      cfg.dest = p.value("dest", std::string());
       if (p.value("persist", true) && !cfg.token.empty()) SaveConfig(cfg);
       if (cfg.token.empty()) {
         PostError("A GitHub token is required.");
@@ -999,6 +1410,73 @@ class MainFrame : public wxFrame {
       return;
     }
 
+    if (msg.rfind("LOAD_RELEASES:", 0) == 0) {
+      json p = payloadOf(strlen("LOAD_RELEASES:"));
+      if (p.is_discarded()) return;
+      Config cfg = LoadConfig();
+      cfg.token = p.value("token", cfg.token);
+      cfg.repo = p.value("repo", cfg.repo);
+      if (cfg.repo.empty()) {
+        PostError("A repository (owner/name) is required.");
+        return;
+      }
+      LoadReleasesAsync(cfg);
+      return;
+    }
+
+    if (msg == "BROWSE_DEST") {
+      wxDirDialog dlg(this, "Choose where downloads go", LoadConfig().dest, wxDD_DEFAULT_STYLE);
+      if (dlg.ShowModal() == wxID_OK) {
+        Config cfg = LoadConfig();
+        cfg.dest = dlg.GetPath().utf8_string();
+        SaveConfig(cfg);
+        Emit({{"kind", "dest"}, {"path", cfg.dest}});
+      }
+      return;
+    }
+
+    if (msg.rfind("START_DOWNLOAD:", 0) == 0) {
+      json p = payloadOf(strlen("START_DOWNLOAD:"));
+      if (p.is_discarded()) return;
+      DownloadRequest req;
+      req.token = p.value("token", "");
+      req.repo = p.value("repo", "");
+      req.tag = p.value("tag", "");
+      req.dest = p.value("dest", "");
+      req.workers = std::clamp(p.value("workers", 8), 1, kMaxWorkers);
+      if (req.token.empty() || req.repo.empty()) {
+        PostError("A GitHub token and repository are required.");
+        return;
+      }
+      if (p.contains("assets") && p["assets"].is_array()) {
+        for (const auto& a : p["assets"]) {
+          DownloadItem item;
+          item.id = a.value("id", 0LL);
+          item.name = a.value("name", std::string());
+          item.size = a.value("size", 0LL);
+          if (item.id) req.items.push_back(item);
+        }
+      }
+      if (req.items.empty()) {
+        PostError("Select at least one asset to download.");
+        return;
+      }
+      Config saved = LoadConfig();
+      saved.repo = req.repo;
+      saved.tag = req.tag;
+      saved.dest = req.dest;
+      saved.workers = req.workers;
+      if (!req.token.empty() && p.value("persist", true)) saved.token = req.token;
+      SaveConfig(saved);
+      if (dl_ && !dl_->done()) {
+        PostError("A download is already running.");
+        return;
+      }
+      dl_ = std::make_shared<DownloadEngine>(req);
+      dl_->Start();
+      return;
+    }
+
     if (msg.rfind("DELETE_ASSET:", 0) == 0) {
       json p = payloadOf(strlen("DELETE_ASSET:"));
       if (p.is_discarded()) return;
@@ -1019,11 +1497,13 @@ class MainFrame : public wxFrame {
 
   void OnClose(wxCloseEvent& evt) {
     if (batch_) batch_->Cancel();
+    if (dl_) dl_->Cancel();
     evt.Skip();
   }
 
   wxWebView* web_ = nullptr;
   std::shared_ptr<Engine> batch_;
+  std::shared_ptr<DownloadEngine> dl_;
 };
 
 class App : public wxApp {
@@ -1042,8 +1522,9 @@ class App : public wxApp {
 namespace {
 
 int RunCli(int argc, char** argv) {
-  std::string repo, tag, token;
+  std::string repo, tag, token, dest;
   int workers = 8;
+  bool download = false;
   std::vector<std::string> paths;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -1062,6 +1543,10 @@ int RunCli(int argc, char** argv) {
       workers = std::atoi(next("--workers").c_str());
     else if (a == "--verify")
       continue;
+    else if (a == "--dest")
+      dest = next("--dest");
+    else if (a == "--download")
+      download = true;
     else
       paths.push_back(a);
   }
@@ -1082,6 +1567,55 @@ int RunCli(int argc, char** argv) {
                 j.is_object() && j.contains("login") ? j["login"].get<std::string>().c_str() : "",
                 r.err.c_str());
     return r.code == 200 ? 0 : 1;
+  }
+
+  if (download) {
+    if (token.empty() || repo.empty()) {
+      std::fprintf(stderr, "Usage: github-release-uploader --cli --download --repo owner/name "
+                           "[--tag TAG] [--dest DIR] [--workers N] [ASSET...]\n");
+      return 2;
+    }
+    json meta = tag.empty()
+                    ? json::parse(HttpRequest("GET", std::string(kApiBase) + "/repos/" + repo +
+                                                       "/releases/latest", token).body,
+                                  nullptr, false)
+                    : FetchRelease(repo, tag, token, nullptr);
+    if (!meta.is_object() || !meta.contains("assets")) {
+      std::fprintf(stderr, "Release not found\n");
+      return 1;
+    }
+    DownloadRequest req;
+    req.token = token;
+    req.repo = repo;
+    req.tag = meta.value("tag_name", tag);
+    req.dest = dest;
+    req.workers = workers;
+    for (const auto& a : meta["assets"]) {
+      const std::string name = a.value("name", std::string());
+      if (!paths.empty() &&
+          std::find(paths.begin(), paths.end(), name) == paths.end())
+        continue;
+      req.items.push_back({a.value("id", 0LL), name, a.value("size", 0LL)});
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_sinkMutex);
+      g_sink = [](const json& p) {
+        const std::string kind = p.value("kind", "");
+        if (kind == "log") {
+          std::printf("%s\n", p.value("msg", "").c_str());
+        } else if (kind == "dlaggregate") {
+          std::printf("\r[combined %s  eta %s  %s/%s]   ", p.value("speed", "").c_str(),
+                      p.value("eta", "").c_str(), p.value("done", "").c_str(),
+                      p.value("total", "").c_str());
+          std::fflush(stdout);
+        } else if (kind == "dldone") {
+          std::printf("\n%s\n", p.value("msg", "").c_str());
+        }
+      };
+    }
+    auto engine = std::make_shared<DownloadEngine>(req);
+    engine->RunBlocking();
+    return engine->failed() == 0 ? 0 : 1;
   }
 
   if (token.empty() || repo.empty() || tag.empty() || paths.empty()) {

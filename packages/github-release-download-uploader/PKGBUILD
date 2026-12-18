@@ -1,0 +1,61 @@
+pkgname=github-release-download-uploader
+pkgver=1.3.0
+pkgrel=1
+pkgdesc="Download and upload GitHub release assets from one window"
+arch=('x86_64')
+url="https://github.com/Methusan105/archconfig"
+license=('MIT')
+depends=('wxwidgets-gtk3' 'webkit2gtk-4.1' 'curl' 'nlohmann-json')
+makedepends=('gcc' 'python')
+provides=('github-release-uploader' 'github-release-downloader')
+conflicts=('github-release-uploader' 'github-release-downloader')
+replaces=('github-release-uploader' 'github-release-downloader')
+options=(!strip)
+source=("main.cpp" "ui.html" "github-release-download-uploader.svg")
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+	cd "$srcdir"
+	python3 - <<'PY'
+html = open('ui.html', encoding='utf-8').read()
+assert ')UIHTML' not in html
+with open('ui_html.h', 'w', encoding='utf-8') as out:
+    out.write('// Generated from ui.html by the PKGBUILD. Do not edit.\n')
+    out.write('static const char* kUiHtml = R"UIHTML(')
+    out.write(html)
+    out.write(')UIHTML";\n')
+PY
+}
+
+build() {
+	cd "$srcdir"
+	g++ -O2 -std=c++17 -Wall \
+		$(wx-config --cxxflags) \
+		main.cpp -o github-release-download-uploader \
+		$(wx-config --libs webview,core,base) \
+		-lcurl -pthread
+}
+
+package() {
+	install -Dm755 "$srcdir/github-release-download-uploader" \
+		"$pkgdir/usr/bin/github-release-download-uploader"
+	# Keep the old command names working after the package rename.
+	ln -s github-release-download-uploader "$pkgdir/usr/bin/github-release-uploader"
+	ln -s github-release-download-uploader "$pkgdir/usr/bin/github-release-downloader"
+
+	install -Dm644 "$srcdir/github-release-download-uploader.svg" \
+		"$pkgdir/usr/share/icons/hicolor/scalable/apps/github-release-download-uploader.svg"
+
+	install -d "$pkgdir/usr/share/applications"
+	cat > "$pkgdir/usr/share/applications/github-release-download-uploader.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=GitHub Release Download/Uploader
+Comment=Download and upload GitHub release assets
+Exec=github-release-download-uploader
+Icon=github-release-download-uploader
+Terminal=false
+Categories=Development;Utility;
+Keywords=github;release;upload;download;c++
+EOF
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GitHub Release Uploader Pro
+Comment=Upload assets to GitHub releases with parallel transfers
+Exec=github-release-uploader
+Icon=github-release-uploader
+Terminal=false
+Categories=Development;Utility;
+Keywords=github;release;upload;c++

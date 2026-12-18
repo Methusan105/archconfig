@@ -1,4 +1,5 @@
-<!DOCTYPE html>
+// Generated from ui.html by the PKGBUILD. Do not edit.
+static const char* kUiHtml = R"UIHTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -453,4 +454,4 @@ function showToast(msg, type = '') {
 }
 </script>
 </body>
-</html>
+</html>)UIHTML";

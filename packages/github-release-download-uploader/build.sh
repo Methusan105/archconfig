@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds github-release-uploader. The web UI is embedded in the binary, so
+# Builds github-release-download-uploader. The web UI is embedded in the binary, so
 # ui.html is converted into ui_html.h before compiling.
 set -eu
 cd "$(dirname "$0")"
@@ -16,8 +16,8 @@ PY
 
 g++ -O2 -std=c++17 -Wall -Wextra \
     $(wx-config --cxxflags) \
-    main.cpp -o github-release-uploader \
+    main.cpp -o github-release-download-uploader \
     $(wx-config --libs webview,core,base) \
     -lcurl -pthread
 
-echo "built: $(pwd)/github-release-uploader"
+echo "built: $(pwd)/github-release-download-uploader"
