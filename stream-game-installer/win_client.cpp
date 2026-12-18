@@ -720,7 +720,22 @@ int run_ui(const std::string& repo, int port) {
     const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
     std::cout << "  Stream Game Installer\n  " << url << "\n  Ctrl-C to stop\n" << std::endl;
     win::set_signal(2, [](int) { std::exit(0); });
-    ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+
+    // Edge in app mode is the page in its own window - no tabs, no address bar - which
+    // is as close to the browser UI as Windows gets without the WebView2 SDK.
+    std::string edge = "msedge.exe";
+    char program_files[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("ProgramFiles(x86)", program_files, MAX_PATH) > 0) {
+        const std::string candidate =
+            std::string(program_files) + "\\Microsoft\\Edge\\Application\\msedge.exe";
+        if (GetFileAttributesA(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) edge = candidate;
+    }
+    const std::string app = "\"" + edge + "\" --app=" + url + " --window-size=1180,760";
+    if (ShellExecuteA(nullptr, "open", edge.c_str(), ("--app=" + url + " --window-size=1180,760").c_str(),
+                      nullptr, SW_SHOWNORMAL) <= reinterpret_cast<HINSTANCE>(32)) {
+        ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    (void)app;
     serve(listener, repo);
     return 0;
 }
