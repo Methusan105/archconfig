@@ -93,7 +93,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 }
 
 
-$script:Version = "5.23.36"
+$script:Version = "5.23.37"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB

@@ -744,7 +744,7 @@ int run_ui(const std::string& repo, int port) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
-    std::string mode = args.empty() ? "--gui" : args[0];
+    std::string mode = args.empty() ? "--menu" : args[0];
     std::string repo = "Methusan105/Games-and-Programs";
     int port = 8477;
 
