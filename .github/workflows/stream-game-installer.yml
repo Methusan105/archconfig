@@ -43,7 +43,7 @@ jobs:
           set -Eeuo pipefail
           cd stream-game-installer
           x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra \
-            -static -static-libgcc -static-libstdc++ \
+            -static -static-libgcc -static-libstdc++ -I/usr/include \
             win_client.cpp -o GameInstaller.exe \
             -lwinhttp -lws2_32 -lshell32
           x86_64-w64-mingw32-strip GameInstaller.exe
