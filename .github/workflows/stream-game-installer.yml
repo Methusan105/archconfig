@@ -42,8 +42,10 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd stream-game-installer
+          # only the header-only json library is taken from the host, never its libc
+          mkdir -p third_party && cp -r /usr/include/nlohmann third_party/
           x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra \
-            -static -static-libgcc -static-libstdc++ -I/usr/include \
+            -static -static-libgcc -static-libstdc++ -Ithird_party \
             win_client.cpp -o GameInstaller.exe \
             -lwinhttp -lws2_32 -lshell32
           x86_64-w64-mingw32-strip GameInstaller.exe
