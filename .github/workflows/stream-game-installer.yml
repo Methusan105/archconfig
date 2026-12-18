@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Cross toolchain
-        run: pacman -Syu --noconfirm --needed mingw-w64-gcc mingw-w64-curl nlohmann-json
+        run: pacman -Syu --noconfirm --needed mingw-w64-gcc nlohmann-json
 
       - name: Build GameInstaller.exe
         shell: bash
@@ -45,7 +45,7 @@ jobs:
           x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra \
             -static -static-libgcc -static-libstdc++ \
             win_client.cpp -o GameInstaller.exe \
-            -lcurl -lws2_32 -lshell32 -lwsock32
+            -lwinhttp -lws2_32 -lshell32
           x86_64-w64-mingw32-strip GameInstaller.exe
           file GameInstaller.exe
           ls -l GameInstaller.exe

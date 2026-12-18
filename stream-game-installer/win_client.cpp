@@ -18,7 +18,6 @@ int main() {
 #include "win_compat.hpp"
 #include "launcher_html.hpp"
 
-#include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -26,6 +25,7 @@ int main() {
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -43,15 +43,105 @@ constexpr const char* kVersion = "0.1.0";
 constexpr const char* kStateFile = ".stream-install.state";
 constexpr const char* kProgressFile = ".stream-install.progress";
 
-// ---------------------------------------------------------------- curl glue ---
+// ---------------------------------------------------------------- http glue ---
+//
+// WinHTTP rather than libcurl: it ships with Windows, speaks TLS through schannel,
+// follows the redirect to the asset host, and keeps the download a stream - which
+// is all this needs, and it keeps the exe free of third-party DLLs.
 
-size_t write_to_string(void* data, size_t size, size_t count, void* user) {
-    static_cast<std::string*>(user)->append(static_cast<char*>(data), size * count);
-    return size * count;
+#include <winhttp.h>
+
+struct HttpClient {
+    HINTERNET session = nullptr;
+    HttpClient() {
+        session = WinHttpOpen(L"GameInstaller/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (session != nullptr) {
+            DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy);
+        }
+    }
+    ~HttpClient() {
+        if (session != nullptr) WinHttpCloseHandle(session);
+    }
+};
+
+std::wstring widen(const std::string& text) {
+    if (text.empty()) return L"";
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    std::wstring wide(static_cast<size_t>(size > 0 ? size - 1 : 0), L'\0');
+    if (size > 0) MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide.data(), size);
+    return wide;
 }
 
-size_t write_to_file(void* data, size_t size, size_t count, void* user) {
-    return std::fwrite(data, size, count, static_cast<FILE*>(user)) * size;
+using BodySink = std::function<size_t(const char*, size_t)>;
+
+bool http_get(const std::string& url, uint64_t from, const BodySink& sink, int* status_out = nullptr) {
+    const bool secure = url.rfind("https://", 0) == 0;
+    const size_t host_start = url.find("://");
+    if (host_start == std::string::npos) return false;
+    const size_t path_start = url.find('/', host_start + 3);
+    const std::string host = url.substr(host_start + 3, path_start - host_start - 3);
+    const std::string path = path_start == std::string::npos ? "/" : url.substr(path_start);
+
+    HttpClient client;
+    if (client.session == nullptr) return false;
+    HINTERNET connection = WinHttpConnect(client.session, widen(host).c_str(),
+                                          secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT, 0);
+    if (connection == nullptr) return false;
+    HINTERNET request = WinHttpOpenRequest(connection, L"GET", widen(path).c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           secure ? WINHTTP_FLAG_SECURE : 0);
+    if (request == nullptr) {
+        WinHttpCloseHandle(connection);
+        return false;
+    }
+    if (from > 0) {
+        const std::wstring range = L"Range: bytes=" + std::to_wstring(from) + L"-";
+        WinHttpAddRequestHeaders(request, range.c_str(), static_cast<DWORD>(-1),
+                                 WINHTTP_ADDREQ_FLAG_ADD);
+    }
+    bool ok = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0) != FALSE &&
+              WinHttpReceiveResponse(request, nullptr) != FALSE;
+    if (ok && status_out != nullptr) {
+        DWORD code = 0;
+        DWORD size = sizeof code;
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX);
+        *status_out = static_cast<int>(code);
+    }
+    while (ok) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request, &available)) {
+            ok = false;
+            break;
+        }
+        if (available == 0) break;
+        std::string chunk(available, '\0');
+        DWORD read = 0;
+        if (!WinHttpReadData(request, chunk.data(), available, &read) || read == 0) {
+            ok = false;
+            break;
+        }
+        chunk.resize(read);
+        if (sink(chunk.data(), chunk.size()) != chunk.size()) {
+            ok = false;
+            break;
+        }
+    }
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connection);
+    return ok;
+}
+
+std::string fetch_text(const std::string& url) {
+    std::string body;
+    http_get(url, 0, [&](const char* data, size_t size) {
+        body.append(data, size);
+        return size;
+    });
+    return body;
 }
 
 struct FeedContext {
@@ -61,45 +151,15 @@ struct FeedContext {
     uint64_t total = 0;
 };
 
-size_t write_to_tar(void* data, size_t size, size_t count, void* user) {
-    auto* context = static_cast<FeedContext*>(user);
-    const size_t bytes = size * count;
-    if (context->tar_stdin != nullptr && bytes > 0) {
-        std::fwrite(data, 1, bytes, context->tar_stdin);
-        std::fflush(context->tar_stdin);
-    }
-    context->received += bytes;
-    return bytes;
-}
-
-std::string fetch_text(const std::string& url) {
-    CURL* curl = curl_easy_init();
-    if (curl == nullptr) return "";
-    std::string body;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "game-installer");
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-    const CURLcode result = curl_easy_perform(curl);
-    curl_easy_cleanup(curl);
-    if (result != CURLE_OK) return "";
-    return body;
-}
-
 bool stream_url_into(const std::string& url, uint64_t from, FeedContext& context) {
-    CURL* curl = curl_easy_init();
-    if (curl == nullptr) return false;
-    const std::string range = std::to_string(from) + "-";
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "game-installer");
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_tar);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &context);
-    if (from > 0) curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
-    const CURLcode result = curl_easy_perform(curl);
-    curl_easy_cleanup(curl);
-    return result == CURLE_OK;
+    return http_get(url, from, [&](const char* data, size_t size) {
+        if (context.tar_stdin != nullptr && size > 0) {
+            std::fwrite(data, 1, size, context.tar_stdin);
+            std::fflush(context.tar_stdin);
+        }
+        context.received += size;
+        return size;
+    });
 }
 
 // ------------------------------------------------------------------- state ---
@@ -439,27 +499,8 @@ void respond_json(int fd, const json& value) {
 
 json list_releases(const std::string& repo) {
     json games = json::array();
-    std::string token;
-    if (const char* env = std::getenv("GH_TOKEN")) token = env;
-    CURL* curl = curl_easy_init();
-    if (curl == nullptr) return games;
-    std::string body;
-    std::string url = "https://api.github.com/repos/" + repo + "/releases?per_page=100";
-    struct curl_slist* headers = nullptr;
-    headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
-    headers = curl_slist_append(headers, "User-Agent: game-installer");
-    if (!token.empty()) {
-        headers = curl_slist_append(headers, ("Authorization: Bearer " + token).c_str());
-    }
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_to_string);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-    const CURLcode result = curl_easy_perform(curl);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    if (result != CURLE_OK) return games;
+    const std::string body = fetch_text("https://api.github.com/repos/" + repo + "/releases?per_page=100");
+    if (body.empty()) return games;
 
     json releases;
     try {
@@ -641,7 +682,6 @@ int run_ui(const std::string& repo, int port) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    curl_global_init(CURL_GLOBAL_DEFAULT);
     std::vector<std::string> args(argv + 1, argv + argc);
     std::string mode = args.empty() ? "--ui" : args[0];
     std::string repo = "Methusan105/Games-and-Programs";
