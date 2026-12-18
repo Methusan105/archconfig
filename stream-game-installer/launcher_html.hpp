@@ -180,6 +180,10 @@ async function load() {
     const r = await fetch("/api/games").then(r => r.json());
     games = r.games || [];
     $("repo").textContent = r.repo || "games-and-programs";
+    if (r.error) {
+      $("games").innerHTML = `<div class="state bad">${r.error}</div>`;
+      return;
+    }
     if (!games.length) { $("games").innerHTML = '<div class="state">No releases with a manifest found.</div>'; return; }
     render("");
   } catch (e) { $("games").innerHTML = '<div class="state bad">Could not reach the installer backend.</div>'; }

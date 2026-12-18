@@ -78,7 +78,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.29"
+$script:Version = "5.23.30"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -703,6 +703,10 @@ async function load() {
     const r = await fetch("/api/games").then(r => r.json());
     games = r.games || [];
     $("repo").textContent = r.repo || "games-and-programs";
+    if (r.error) {
+      $("games").innerHTML = `<div class="state bad">${r.error}</div>`;
+      return;
+    }
     if (!games.length) { $("games").innerHTML = '<div class="state">No releases with a manifest found.</div>'; return; }
     render("");
   } catch (e) { $("games").innerHTML = '<div class="state bad">Could not reach the installer backend.</div>'; }
@@ -1013,6 +1017,45 @@ fetch("/api/home").then(r => r.json()).then(r => { if (r.home && !$("dir").value
 </body></html>
 '@
 
+# The Linux launcher offers a numbered menu; without one the script used to jump
+# straight into the window with no way to pack, check or install from the keyboard.
+function Invoke-Menu {
+    param([string]$Repository = "Methusan105/Games-and-Programs", [int]$Port = 8477)
+
+    while ($true) {
+        $style = Get-Style
+        Write-Header -Style $style -Title "Stream Game Installer $($script:Version)" `
+            -Details "streaming tar, no archive on disk"
+        Write-Host "  1  Open the launcher window  releases, folder, connections"
+        Write-Host "  2  Pack a game folder into split parts"
+        Write-Host ("  3  Pack an update {0} one patch per base version" -f (Get-Dot $style))
+        Write-Host "  4  Install or update by streaming (terminal)"
+        Write-Host "  5  Check whether a game has an update"
+        Write-Host "  0  Quit"
+        Write-Host ""
+        $choice = Read-Host "  Choose [1-5, Enter for the window]"
+        Write-Host ""
+        if (-not $choice) { $choice = "1" }
+
+        switch ($choice) {
+            "0" { return }
+            "1" { Invoke-LauncherUi -Repository $Repository -Port $Port }
+            "2" { Invoke-PackGame }
+            "3" {
+                $version = Read-Host "  Version this update brings (blank to skip)"
+                $base = Read-Host "  Base game manifest (URL or path, blank to skip)"
+                $arguments = @{ Payload = $true }
+                if ($version) { $arguments.TargetVersion = $version }
+                if ($base) { $arguments.Link = $base }
+                Invoke-PackGame @arguments
+            }
+            "4" { Invoke-StreamInstall }
+            "5" { Invoke-UpdateCheck }
+            default { Write-Host "  unknown choice" }
+        }
+    }
+}
+
 function Invoke-LauncherUi {
     param([string]$Repository = "Methusan105/Games-and-Programs", [int]$Port = 8477)
 
@@ -1127,6 +1170,7 @@ function Invoke-LauncherUi {
             }
             elseif ($path -like "/api/games*") {
                 $games = @()
+                $listingError = ""
                 try {
                     $headers = @{ "User-Agent" = "stream-game-installer/$($script:Version)"; "Accept" = "application/vnd.github+json" }
                     $token = if ($env:GH_TOKEN) { $env:GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { "" }
@@ -1146,8 +1190,10 @@ function Invoke-LauncherUi {
                             manifest = "https://github.com/$Repository/releases/download/$($release.tag_name)/game_installer.json"
                         }
                     }
-                } catch { }
-                Send-Json -Stream $stream -Value @{ repo = $Repository; games = $games }
+                } catch {
+                    $listingError = "could not read the releases of " + $Repository + ": " + $_.Exception.Message
+                }
+                Send-Json -Stream $stream -Value @{ repo = $Repository; games = $games; error = $listingError }
             }
             elseif ($path -like "/api/ls*") {
                 $target = if ($path -match 'path=([^&]*)') { [System.Uri]::UnescapeDataString($Matches[1]) } else { "" }
@@ -2344,7 +2390,7 @@ switch ($Mode) {
     "check" { Invoke-UpdateCheck -InputSource $InputSource -InstallDir $InstallDir }
     "ui" { Invoke-LauncherUi -Repository $Repo -Port $Port }
     default {
-        Invoke-LauncherUi -Repository $Repo -Port $Port
+        Invoke-Menu -Repository $Repo -Port $Port
         exit 0
     }
     "menu-cli" {
