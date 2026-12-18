@@ -61,7 +61,8 @@ void LogEvent(const json& payload) {
   static std::mutex logMutex;
   std::lock_guard<std::mutex> lock(logMutex);
   const char* xdg = std::getenv("XDG_CACHE_HOME");
-  std::string dir = (xdg && *xdg) ? xdg : HomeDir() + "/.cache";
+  const char* home = std::getenv("HOME");
+  std::string dir = (xdg && *xdg) ? xdg : std::string(home ? home : "") + "/.cache";
   dir += std::string("/") + kAppDirName;
   ::mkdir(dir.c_str(), 0700);
   const std::string path = dir + "/app.log";
@@ -293,6 +294,15 @@ json FetchRelease(const std::string& repo, const std::string& tag, const std::st
   }
   if (out) *out = direct;
   return json();
+}
+
+void MakeDirs(const std::string& path) {
+  std::string cur;
+  for (char c : path) {
+    cur += c;
+    if (c == '/' && cur.size() > 1) ::mkdir(cur.c_str(), 0755);
+  }
+  ::mkdir(path.c_str(), 0755);
 }
 
 std::string ReadGhCliToken() {
@@ -1162,15 +1172,6 @@ void LoadReleasesAsync(Config cfg) {
 }
 
 // ------------------------------------------------------------ asset lists ---
-
-void MakeDirs(const std::string& path) {
-  std::string cur;
-  for (char c : path) {
-    cur += c;
-    if (c == '/' && cur.size() > 1) ::mkdir(cur.c_str(), 0755);
-  }
-  ::mkdir(path.c_str(), 0755);
-}
 
 void LoadAssetsAsync(Config cfg) {
   std::thread([cfg]() {
