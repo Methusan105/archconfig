@@ -653,6 +653,49 @@ void serve(int listener, const std::string& repo) {
     }
 }
 
+std::string ask(const std::string& prompt) {
+    std::cout << prompt << std::flush;
+    std::string line;
+    std::getline(std::cin, line);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    return line;
+}
+
+int run_menu(const std::string& repo, int port) {
+    while (true) {
+        std::cout << "\n  Stream Game Installer " << kVersion << "\n"
+                  << "  1  Install or update by streaming\n"
+                  << "  2  Pack a game folder into parts\n"
+                  << "  3  Open the launcher window (browser)\n"
+                  << "  0  Quit\n"
+                  << "\n  Choose [1-3]: " << std::flush;
+        std::string choice;
+        if (!std::getline(std::cin, choice)) return 0;
+        while (!choice.empty() && (choice.back() == '\r')) choice.pop_back();
+        if (choice.empty()) choice = "1";
+
+        if (choice == "0") return 0;
+        if (choice == "1") {
+            const std::string source = ask("  Release URL or manifest path: ");
+            if (source.empty()) continue;
+            const std::string folder = ask("  Install folder: ");
+            if (folder.empty()) continue;
+            do_install(source, folder);
+        } else if (choice == "2") {
+            const std::string folder = ask("  Game folder: ");
+            if (folder.empty()) continue;
+            const std::string out = ask("  Output folder: ");
+            if (out.empty()) continue;
+            const std::string size = ask("  Part size in MB [2000]: ");
+            do_pack(folder, out, size.empty() ? 2000 : std::atoi(size.c_str()));
+        } else if (choice == "3") {
+            run_ui(repo, port);
+        } else {
+            std::cout << "  unknown choice\n";
+        }
+    }
+}
+
 int run_ui(const std::string& repo, int port) {
     win::net_init();
     int listener = -1;
@@ -683,7 +726,7 @@ int run_ui(const std::string& repo, int port) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
-    std::string mode = args.empty() ? "--ui" : args[0];
+    std::string mode = args.empty() ? "--menu" : args[0];
     std::string repo = "Methusan105/Games-and-Programs";
     int port = 8477;
 
@@ -696,6 +739,7 @@ int main(int argc, char** argv) {
         std::cout << "GameInstaller " << kVersion << std::endl;
         return 0;
     }
+    if (mode == "--menu") return run_menu(repo, port);
     if (mode == "--ui") return run_ui(repo, port);
     if (mode == "--pack") {
         if (args.size() < 4) {
@@ -712,6 +756,7 @@ int main(int argc, char** argv) {
         return do_install(args[1], args[2]);
     }
     std::cout << "GameInstaller " << kVersion << "\n"
+              << "  --menu (default)  the console menu\n"
               << "  --ui [--port N] [--repo OWNER/NAME]\n"
               << "  --pack <folder> <out> <part-mb>\n"
               << "  --install <manifest> <folder>\n";
