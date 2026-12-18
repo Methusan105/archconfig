@@ -1,0 +1,1078 @@
+// GitHub Release Uploader Pro
+// C++17 + wxWidgets (WebKit2GTK web UI) + libcurl.
+//
+// Elements are uploaded over N parallel HTTP/1.1 connections and the UI shows
+// the true combined throughput of everything in flight. The GitHub session is
+// stored once in ~/.config/github-release-uploader/config.json (chmod 0600) and
+// reused on every launch.
+
+#include <wx/wx.h>
+#include <wx/webview.h>
+#include <wx/filedlg.h>
+#include <wx/dirdlg.h>
+#include <wx/dir.h>
+#include <wx/filename.h>
+#include <wx/stdpaths.h>
+#include <wx/utils.h>
+
+#include <curl/curl.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <vector>
+
+#include "ui_html.h"
+
+using json = nlohmann::json;
+using SteadyClock = std::chrono::steady_clock;
+
+namespace {
+
+const char* kAppDirName = "github-release-uploader";
+const char* kUserAgent = "GitHub-Release-Uploader-Pro/1.2.0";
+const char* kApiBase = "https://api.github.com";
+const char* kUploadBase = "https://uploads.github.com";
+const char* kApiVersion = "2022-11-28";
+
+constexpr int kProgressTickMs = 200;
+constexpr int kMaxWorkers = 16;
+
+// Every message for the UI goes through this sink so the same engine can run
+// headless (--cli) for testing.
+std::mutex g_sinkMutex;
+std::function<void(const json&)> g_sink;
+
+void Emit(const json& payload) {
+  std::function<void(const json&)> sink;
+  {
+    std::lock_guard<std::mutex> lock(g_sinkMutex);
+    sink = g_sink;
+  }
+  if (sink) sink(payload);
+}
+
+void PostLog(const std::string& msg, const std::string& cls = "") {
+  Emit({{"kind", "log"}, {"msg", msg}, {"cls", cls}});
+}
+
+void PostError(const std::string& msg) {
+  Emit({{"kind", "error"}, {"msg", msg}});
+  PostLog(msg, "err");
+}
+
+// ---------------------------------------------------------------- config ---
+
+std::string HomeDir() {
+  const char* home = std::getenv("HOME");
+  return home ? home : "";
+}
+
+std::string ConfigDir() {
+  const char* xdg = std::getenv("XDG_CONFIG_HOME");
+  std::string base = (xdg && *xdg) ? xdg : HomeDir() + "/.config";
+  return base + "/" + kAppDirName;
+}
+
+std::string ConfigPath() { return ConfigDir() + "/config.json"; }
+
+struct Config {
+  std::string token;
+  std::string repo;
+  std::string tag;
+  int workers = 8;
+};
+
+Config LoadConfig() {
+  Config c;
+  std::ifstream in(ConfigPath());
+  if (!in) return c;
+  json j = json::parse(in, nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return c;
+  c.token = j.value("token", "");
+  c.repo = j.value("repo", "");
+  c.tag = j.value("tag", "");
+  c.workers = std::clamp(j.value("workers", 8), 1, kMaxWorkers);
+  return c;
+}
+
+void SaveConfig(const Config& c) {
+  ::mkdir(ConfigDir().c_str(), 0700);
+  ::chmod(ConfigDir().c_str(), 0700);
+  const std::string path = ConfigPath();
+  const std::string tmp = path + ".tmp";
+  json j;
+  j["token"] = c.token;
+  j["repo"] = c.repo;
+  j["tag"] = c.tag;
+  j["workers"] = c.workers;
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out) return;
+    out << j.dump(2) << "\n";
+  }
+  ::chmod(tmp.c_str(), 0600);
+  ::rename(tmp.c_str(), path.c_str());
+}
+
+// ---------------------------------------------------------------- format ---
+
+std::string FormatSize(double bytes) {
+  const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+  int u = 0;
+  while (bytes >= 1024.0 && u < 4) {
+    bytes /= 1024.0;
+    ++u;
+  }
+  char buf[64];
+  if (u == 0)
+    std::snprintf(buf, sizeof(buf), "%.0f %s", bytes, units[u]);
+  else
+    std::snprintf(buf, sizeof(buf), "%.1f %s", bytes, units[u]);
+  return buf;
+}
+
+std::string FormatSpeed(double bytesPerSec) { return FormatSize(bytesPerSec) + "/s"; }
+
+std::string FormatEta(double seconds) {
+  if (!(seconds >= 0) || seconds > 86400.0 * 5) return "--";
+  long s = static_cast<long>(seconds + 0.5);
+  char buf[64];
+  if (s < 60)
+    std::snprintf(buf, sizeof(buf), "%lds", s);
+  else if (s < 3600)
+    std::snprintf(buf, sizeof(buf), "%ldm %02lds", s / 60, s % 60);
+  else
+    std::snprintf(buf, sizeof(buf), "%ldh %02ldm", s / 3600, (s % 3600) / 60);
+  return buf;
+}
+
+// ------------------------------------------------------------------ http ---
+
+struct HttpResponse {
+  long code = 0;
+  std::string body;
+  std::string err;
+  bool ok() const { return err.empty() && code >= 200 && code < 300; }
+};
+
+size_t WriteToString(char* data, size_t size, size_t nmemb, void* userp) {
+  auto* out = static_cast<std::string*>(userp);
+  out->append(data, size * nmemb);
+  return size * nmemb;
+}
+
+std::string UrlEncode(const std::string& value) {
+  CURL* h = curl_easy_init();
+  if (!h) return value;
+  char* enc = curl_easy_escape(h, value.c_str(), static_cast<int>(value.size()));
+  std::string out = enc ? enc : value;
+  curl_free(enc);
+  curl_easy_cleanup(h);
+  return out;
+}
+
+curl_slist* GithubHeaders(const std::string& token) {
+  curl_slist* h = nullptr;
+  h = curl_slist_append(h, ("Authorization: Bearer " + token).c_str());
+  h = curl_slist_append(h, "Accept: application/vnd.github+json");
+  h = curl_slist_append(h, (std::string("X-GitHub-Api-Version: ") + kApiVersion).c_str());
+  h = curl_slist_append(h, (std::string("User-Agent: ") + kUserAgent).c_str());
+  h = curl_slist_append(h, "Expect:");
+  return h;
+}
+
+HttpResponse HttpRequest(const std::string& method, const std::string& url,
+                         const std::string& token) {
+  HttpResponse r;
+  CURL* h = curl_easy_init();
+  if (!h) {
+    r.err = "curl init failed";
+    return r;
+  }
+  curl_slist* headers = GithubHeaders(token);
+  curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, WriteToString);
+  curl_easy_setopt(h, CURLOPT_WRITEDATA, &r.body);
+  curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 20L);
+  curl_easy_setopt(h, CURLOPT_TIMEOUT, 120L);
+  curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(h, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+  if (method == "DELETE") curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, "DELETE");
+  CURLcode rc = curl_easy_perform(h);
+  if (rc != CURLE_OK) {
+    r.err = curl_easy_strerror(rc);
+  } else {
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &r.code);
+  }
+  curl_slist_free_all(headers);
+  curl_easy_cleanup(h);
+  return r;
+}
+
+std::string ReleaseUrl(const std::string& repo, const std::string& tag) {
+  return std::string(kApiBase) + "/repos/" + repo + "/releases/tags/" + UrlEncode(tag);
+}
+
+// Release lookup by tag. A draft release is invisible to /releases/tags/<tag>,
+// so fall back to listing releases (which includes drafts).
+json FetchRelease(const std::string& repo, const std::string& tag, const std::string& token,
+                  HttpResponse* out) {
+  HttpResponse direct = HttpRequest("GET", ReleaseUrl(repo, tag), token);
+  json j = json::parse(direct.body, nullptr, false);
+  if (direct.code == 200 && j.is_object() && j.contains("id")) {
+    if (out) *out = direct;
+    return j;
+  }
+  HttpResponse list = HttpRequest(
+      "GET", std::string(kApiBase) + "/repos/" + repo + "/releases?per_page=100", token);
+  json arr = json::parse(list.body, nullptr, false);
+  if (list.code == 200 && arr.is_array()) {
+    for (const auto& rel : arr) {
+      if (rel.is_object() && rel.value("tag_name", std::string()) == tag) {
+        if (out) *out = list;
+        return rel;
+      }
+    }
+  }
+  if (out) *out = direct;
+  return json();
+}
+
+std::string ReadGhCliToken() {
+  FILE* pipe = popen("gh auth token 2>/dev/null", "r");
+  if (!pipe) return "";
+  std::string out;
+  char buf[512];
+  while (fgets(buf, sizeof(buf), pipe)) out += buf;
+  pclose(pipe);
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' '))
+    out.pop_back();
+  return out;
+}
+
+void CheckToken(const Config& cfg, const std::function<void(std::string)>& onOk = nullptr) {
+  std::thread([cfg, onOk]() {
+    Emit({{"kind", "auth"},
+          {"status", "checking"},
+          {"login", ""},
+          {"message", "Checking GitHub session\u2026"}});
+    if (cfg.token.empty()) {
+      Emit({{"kind", "auth"},
+            {"status", "signed_out"},
+            {"login", ""},
+            {"message", "Not signed in"}});
+      return;
+    }
+    HttpResponse r = HttpRequest("GET", std::string(kApiBase) + "/user", cfg.token);
+    json j = json::parse(r.body, nullptr, false);
+    if (r.code == 200 && j.is_object() && j.contains("login")) {
+      std::string login = j["login"].get<std::string>();
+      Emit({{"kind", "auth"},
+            {"status", "ok"},
+            {"login", login},
+            {"message", "Signed in as " + login}});
+      PostLog("Signed in as " + login, "ok");
+      if (onOk) onOk(login);
+    } else if (r.code == 401) {
+      Emit({{"kind", "auth"},
+            {"status", "bad_token"},
+            {"login", ""},
+            {"message", "Token rejected by GitHub (401). Sign in again."}});
+      PostLog("Token rejected by GitHub (401).", "err");
+    } else {
+      std::string why = r.err.empty() ? ("HTTP " + std::to_string(r.code)) : r.err;
+      Emit({{"kind", "auth"},
+            {"status", "error"},
+            {"login", ""},
+            {"message", "Could not verify token: " + why}});
+    }
+  }).detach();
+}
+
+void ImportGhToken(bool onlyIfSignedIn) {
+  std::thread([onlyIfSignedIn]() {
+    std::string token = ReadGhCliToken();
+    if (token.empty()) {
+      if (!onlyIfSignedIn)
+        PostError("Could not read a token from the gh CLI. Is it signed in?");
+      return;
+    }
+    Config cfg = LoadConfig();
+    cfg.token = token;
+    SaveConfig(cfg);
+    CheckToken(cfg);
+  }).detach();
+}
+
+// ---------------------------------------------------------------- upload ---
+
+struct Xfer {
+  int id = 0;
+  std::string path;
+  std::string name;
+  uint64_t total = 0;
+  uint64_t sent = 0;
+  uint64_t lastSent = 0;
+  uint64_t issued = 0;
+  double speed = 0.0;
+  // Sliding window of (time, bytes) samples; instantaneous deltas spike when
+  // libcurl hands a large chunk to the socket buffer, a window reports the
+  // rate the link is actually sustaining.
+  std::deque<std::pair<SteadyClock::time_point, uint64_t>> samples;
+  CURL* handle = nullptr;
+  curl_slist* headerList = nullptr;
+  std::ifstream file;
+  std::string response;
+  long code = 0;
+  int attempt = 0;
+};
+
+class Engine : public std::enable_shared_from_this<Engine> {
+ public:
+  Engine(std::string token, std::string repo, std::string tag, std::vector<std::string> paths,
+         int workers)
+      : token_(std::move(token)),
+        repo_(std::move(repo)),
+        tag_(std::move(tag)),
+        paths_(std::move(paths)),
+        workers_(std::clamp(workers, 1, kMaxWorkers)) {}
+
+  void Start() {
+    auto self = shared_from_this();
+    std::thread([self]() { self->Run(); }).detach();
+  }
+
+  void Cancel() { cancel_ = true; }
+
+  bool done() const { return done_; }
+  int uploaded() const { return uploaded_; }
+  int failed() const { return failed_; }
+
+  // Runs the batch on the calling thread; used by --cli.
+  void RunBlocking() { Run(); }
+
+ private:
+  void Run() {
+    PostLog("Fetching release " + tag_ + " from " + repo_ + " \u2026");
+    HttpResponse rel;
+    json meta = FetchRelease(repo_, tag_, token_, &rel);
+    if (meta.empty() || !meta.contains("id")) {
+      std::string why = rel.err.empty() ? ("HTTP " + std::to_string(rel.code)) : rel.err;
+      PostError("Release " + tag_ + " not found or token invalid (" + why + ").");
+      done_ = true;
+      Emit({{"kind", "done"}, {"msg", "Upload failed"}, {"failed", true}});
+      return;
+    }
+    releaseId_ = meta["id"].get<long long>();
+    if (meta.contains("assets") && meta["assets"].is_array()) {
+      for (const auto& a : meta["assets"]) {
+        if (a.contains("name") && a.contains("id"))
+          existingAssets_[a["name"].get<std::string>()] = a["id"].get<long long>();
+      }
+    }
+
+    std::vector<Xfer*> jobs;
+    int nextId = 1;
+    for (const auto& path : paths_) {
+      struct stat st;
+      if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        PostLog("Skipping " + path + " (not a regular file)", "warn");
+        continue;
+      }
+      auto* x = new Xfer();
+      x->id = nextId++;
+      x->path = path;
+      const size_t slash = path.find_last_of('/');
+      x->name = slash == std::string::npos ? path : path.substr(slash + 1);
+      x->total = static_cast<uint64_t>(st.st_size);
+      totalBytes_ += x->total;
+      jobs.push_back(x);
+    }
+    if (jobs.empty()) {
+      PostError("No valid files found to upload.");
+      done_ = true;
+      Emit({{"kind", "done"}, {"msg", "Nothing to upload"}, {"failed", true}});
+      return;
+    }
+    queue_ = std::deque<Xfer*>(jobs.begin(), jobs.end());
+    PostLog("Uploading " + std::to_string(jobs.size()) + " file(s), " +
+                FormatSize(static_cast<double>(totalBytes_)) + " total, " +
+                std::to_string(workers_) + " parallel connections.",
+            "info");
+
+    CURLM* multi = curl_multi_init();
+    curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, static_cast<long>(workers_));
+    curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS, static_cast<long>(workers_));
+
+    double aggregate = 0.0;
+    auto lastTick = SteadyClock::now();
+    while ((!queue_.empty() || !active_.empty()) && !cancel_) {
+      StartQueued(multi);
+
+      int running = 0;
+      curl_multi_perform(multi, &running);
+
+      int msgs = 0;
+      while (CURLMsg* msg = curl_multi_info_read(multi, &msgs)) {
+        if (msg->msg == CURLMSG_DONE) Finish(multi, msg->easy_handle, msg->data.result);
+      }
+
+      if (!queue_.empty() || !active_.empty()) curl_multi_poll(multi, nullptr, 0, 100, nullptr);
+
+      auto now = SteadyClock::now();
+      const double dt = std::chrono::duration<double>(now - lastTick).count();
+      if (dt >= kProgressTickMs / 1000.0) {
+        aggregate = Tick(now, aggregate);
+        lastTick = now;
+      }
+      StartQueued(multi);
+    }
+
+    for (auto& kv : active_) {
+      curl_multi_remove_handle(multi, kv.first);
+      curl_easy_cleanup(kv.first);
+      delete kv.second;
+    }
+    active_.clear();
+    curl_multi_cleanup(multi);
+    for (Xfer* x : queue_) delete x;
+    queue_.clear();
+
+    done_ = true;
+    if (cancel_) {
+      Emit({{"kind", "done"}, {"msg", "Upload cancelled"}, {"failed", true}});
+      return;
+    }
+    if (failed_ == 0) {
+      PostLog("All files uploaded successfully!", "ok");
+      Emit({{"kind", "done"}, {"msg", "All files uploaded successfully!"}, {"failed", false}});
+    } else {
+      std::string msg = std::to_string(failed_) + " of " +
+                        std::to_string(uploaded_ + failed_) + " upload(s) failed.";
+      PostLog(msg, "err");
+      Emit({{"kind", "done"}, {"msg", msg}, {"failed", true}});
+    }
+  }
+
+  void StartQueued(CURLM* multi) {
+    while (!queue_.empty() && active_.size() < static_cast<size_t>(workers_) && !cancel_) {
+      Xfer* x = queue_.front();
+      queue_.pop_front();
+      if (!StartXfer(multi, x)) {
+        delete x;
+        ++failed_;
+      }
+    }
+  }
+
+  static size_t ReadCallback(char* buffer, size_t size, size_t nmemb, void* userp) {
+    auto* x = static_cast<Xfer*>(userp);
+    const size_t want = size * nmemb;
+    x->file.read(buffer, static_cast<std::streamsize>(want));
+    const std::streamsize got = x->file.gcount();
+    if (got <= 0) return 0;
+    x->issued += static_cast<uint64_t>(got);
+    return static_cast<size_t>(got);
+  }
+
+  static int ProgressCallback(void* userp, curl_off_t, curl_off_t, curl_off_t ultotal,
+                              curl_off_t ulnow) {
+    auto* x = static_cast<Xfer*>(userp);
+    if (ultotal > 0) x->total = static_cast<uint64_t>(ultotal);
+    if (ulnow > 0) x->sent = static_cast<uint64_t>(ulnow);
+    return 0;
+  }
+
+  bool StartXfer(CURLM* multi, Xfer* x) {
+    x->response.clear();
+    x->sent = 0;
+    x->lastSent = 0;
+    x->speed = 0.0;
+    x->samples.clear();
+    x->file.close();
+    x->file.clear();
+    x->file.open(x->path, std::ios::binary);
+    if (!x->file) {
+      PostLog("Cannot open " + x->path, "err");
+      return false;
+    }
+
+    const std::string url = std::string(kUploadBase) + "/repos/" + repo_ + "/releases/" +
+                            std::to_string(releaseId_) + "/assets?name=" + UrlEncode(x->name);
+    CURL* h = curl_easy_init();
+    if (!h) return false;
+    curl_slist* headers = GithubHeaders(token_);
+    headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
+
+    curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(h, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(h, CURLOPT_READFUNCTION, &Engine::ReadCallback);
+    curl_easy_setopt(h, CURLOPT_READDATA, x);
+    curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(x->total));
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, WriteToString);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, &x->response);
+    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, &Engine::ProgressCallback);
+    curl_easy_setopt(h, CURLOPT_XFERINFODATA, x);
+    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(h, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(h, CURLOPT_BUFFERSIZE, 128L * 1024L);
+    // One TCP connection per worker: HTTP/2 multiplexing would funnel every
+    // upload through a single connection and cap the combined throughput.
+    curl_easy_setopt(h, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(h, CURLOPT_PIPEWAIT, 0L);
+    // Abort a transfer that stalls instead of hanging the whole batch.
+    curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 90L);
+
+    x->handle = h;
+    x->headerList = headers;
+    if (curl_multi_add_handle(multi, h) != CURLM_OK) {
+      PostLog("Could not schedule " + x->name, "err");
+      curl_slist_free_all(headers);
+      curl_easy_cleanup(h);
+      x->handle = nullptr;
+      return false;
+    }
+    active_[h] = x;
+    Emit({{"kind", "queued"},
+          {"id", x->id},
+          {"name", x->name},
+          {"total", static_cast<double>(x->total)}});
+    return true;
+  }
+
+  void Finish(CURLM* multi, CURL* handle, CURLcode rc) {
+    auto it = active_.find(handle);
+    if (it == active_.end()) return;
+    Xfer* x = it->second;
+    active_.erase(it);
+    curl_multi_remove_handle(multi, handle);
+
+    long code = 0;
+    curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &code);
+    x->code = code;
+    curl_slist_free_all(x->headerList);
+    x->headerList = nullptr;
+    curl_easy_cleanup(handle);
+    x->handle = nullptr;
+    x->file.close();
+
+    json body = json::parse(x->response, nullptr, false);
+    std::string apiMessage;
+    if (body.is_object() && body.contains("message") && body["message"].is_string())
+      apiMessage = body["message"].get<std::string>();
+
+    if (rc == CURLE_OK && (code == 200 || code == 201)) {
+      completedBytes_ += x->total;
+      ++uploaded_;
+      Emit({{"kind", "file_complete"}, {"id", x->id}, {"name", x->name}});
+      PostLog("Uploaded " + x->name + " (" + FormatSize(static_cast<double>(x->total)) + ")", "ok");
+      delete x;
+      return;
+    }
+
+    const bool exists = code == 422 && x->response.find("already_exists") != std::string::npos;
+    if (exists && x->attempt == 0) {
+      long long assetId = 0;
+      auto known = existingAssets_.find(x->name);
+      if (known != existingAssets_.end()) assetId = known->second;
+      if (!assetId) {
+        json j = FetchRelease(repo_, tag_, token_, nullptr);
+        if (j.is_object() && j.contains("assets") && j["assets"].is_array()) {
+          for (const auto& a : j["assets"]) {
+            if (a.contains("name") && a["name"].is_string() && a["name"] == x->name) {
+              assetId = a.value("id", 0LL);
+              existingAssets_[x->name] = assetId;
+            }
+          }
+        }
+      }
+      if (assetId) {
+        PostLog("Asset " + x->name + " already exists, replacing it\u2026", "warn");
+        HttpResponse del = HttpRequest("DELETE",
+                                       std::string(kApiBase) + "/repos/" + repo_ + "/releases/assets/" +
+                                           std::to_string(assetId),
+                                       token_);
+        if (del.ok()) {
+          existingAssets_.erase(x->name);
+          ++x->attempt;
+          queue_.push_front(x);
+          return;
+        }
+        PostLog("Could not replace " + x->name + " (HTTP " + std::to_string(del.code) +
+                    " asset " + std::to_string(assetId) + ")",
+                "err");
+      }
+    }
+
+    ++failed_;
+    std::string why;
+    if (rc != CURLE_OK)
+      why = curl_easy_strerror(rc);
+    else if (!apiMessage.empty())
+      why = "HTTP " + std::to_string(code) + ": " + apiMessage;
+
+    else
+      why = "HTTP " + std::to_string(code);
+    Emit({{"kind", "file_complete"}, {"id", x->id}, {"name", x->name}});
+    PostLog("Failed " + x->name + " (" + why + ")", "err");
+    delete x;
+  }
+
+  double Tick(SteadyClock::time_point now, double previousAggregate) {
+    double aggregate = 0.0;
+    uint64_t inFlight = 0;
+    for (auto& kv : active_) {
+      Xfer* x = kv.second;
+      x->samples.emplace_back(now, x->sent);
+      while (x->samples.size() > 1 &&
+             std::chrono::duration<double>(now - x->samples.front().first).count() > 3.0)
+        x->samples.pop_front();
+
+      const auto& oldest = x->samples.front();
+      const double window = std::chrono::duration<double>(now - oldest.first).count();
+      double windowRate = 0.0;
+      if (window > 0.05 && x->sent >= oldest.second)
+        windowRate = static_cast<double>(x->sent - oldest.second) / window;
+      // libcurl reports progress in bursts when the socket buffers drain, so
+      // ease the windowed rate instead of putting raw bursts on screen.
+      if (x->speed <= 0.0) {
+        x->speed = windowRate;
+      } else {
+        const double eased = x->speed * 0.85 + windowRate * 0.15;
+        x->speed = x->sent >= x->total ? std::max(windowRate, eased * 0.5) : eased;
+      }
+      aggregate += x->speed;
+      inFlight += x->sent;
+
+      const double pct =
+          x->total ? 100.0 * static_cast<double>(x->sent) / static_cast<double>(x->total) : 0.0;
+      const double remaining = static_cast<double>(x->total - std::min(x->sent, x->total));
+      const double eta = x->speed > 1.0 ? remaining / x->speed : -1.0;
+      Emit({{"kind", "progress"},
+            {"id", x->id},
+            {"name", x->name},
+            {"pct", std::round(pct * 10.0) / 10.0},
+            {"speed", FormatSpeed(x->speed)},
+            {"eta", FormatEta(eta)}});
+    }
+
+    const bool busy = !active_.empty();
+    const double shown =
+        busy ? aggregate : (previousAggregate > 0.0 ? previousAggregate * 0.5 : 0.0);
+
+    const double doneBytes =
+        static_cast<double>(completedBytes_) + static_cast<double>(inFlight);
+    const double pctOverall =
+        totalBytes_ ? 100.0 * doneBytes / static_cast<double>(totalBytes_) : 0.0;
+    const double remaining = totalBytes_ ? static_cast<double>(totalBytes_) - doneBytes : 0.0;
+    const double eta = shown > 1.0 ? remaining / shown : -1.0;
+
+    Emit({{"kind", "aggregate"},
+          {"speed", FormatSpeed(shown)},
+          {"eta", FormatEta(eta)},
+          {"active", static_cast<int>(active_.size())},
+          {"workers", workers_}});
+    Emit({{"kind", "overall"}, {"pct", std::round(pctOverall * 10.0) / 10.0}});
+    return shown;
+  }
+
+  std::string token_, repo_, tag_;
+  std::vector<std::string> paths_;
+  int workers_;
+  long long releaseId_ = 0;
+  std::deque<Xfer*> queue_;
+  std::map<CURL*, Xfer*> active_;
+  std::map<std::string, long long> existingAssets_;
+  uint64_t totalBytes_ = 0;
+  uint64_t completedBytes_ = 0;
+  int uploaded_ = 0;
+  int failed_ = 0;
+  std::atomic<bool> cancel_{false};
+  std::atomic<bool> done_{false};
+};
+
+// ------------------------------------------------------------ asset lists ---
+
+void LoadAssetsAsync(Config cfg) {
+  std::thread([cfg]() {
+    HttpResponse r;
+    json j = FetchRelease(cfg.repo, cfg.tag, cfg.token, &r);
+    if (j.empty() || !j.is_object()) {
+      std::string why = r.err.empty() ? ("HTTP " + std::to_string(r.code)) : r.err;
+      PostError("Failed to fetch release assets (" + why + ").");
+      return;
+    }
+    json list = json::array();
+    if (j.contains("assets") && j["assets"].is_array()) {
+      for (const auto& a : j["assets"]) {
+        list.push_back({{"id", a.value("id", 0LL)},
+                        {"name", a.value("name", std::string())},
+                        {"size", a.value("size", 0LL)}});
+      }
+    }
+    Emit({{"kind", "assets"}, {"data", list}});
+    PostLog("Loaded " + std::to_string(list.size()) + " asset(s) from " + cfg.tag + ".");
+  }).detach();
+}
+
+void DeleteAssetAsync(Config cfg, long long assetId, std::string name) {
+  std::thread([cfg, assetId, name]() {
+    HttpResponse r = HttpRequest(
+        "DELETE",
+        std::string(kApiBase) + "/repos/" + cfg.repo + "/releases/assets/" +
+            std::to_string(assetId),
+        cfg.token);
+    if (r.ok()) {
+      PostLog("Deleted " + name + ".", "ok");
+      LoadAssetsAsync(cfg);
+    } else {
+      std::string why = r.err.empty() ? ("HTTP " + std::to_string(r.code)) : r.err;
+      PostError("Could not delete " + name + " (" + why + ").");
+    }
+  }).detach();
+}
+
+// -------------------------------------------------------------------- app ---
+
+wxDECLARE_EVENT(EVT_UI_JSON, wxThreadEvent);
+wxDEFINE_EVENT(EVT_UI_JSON, wxThreadEvent);
+
+wxFrame* g_frame = nullptr;
+
+class FileCollector : public wxDirTraverser {
+ public:
+  explicit FileCollector(std::vector<std::string>& out) : out_(out) {}
+  wxDirTraverseResult OnFile(const wxString& path) override {
+    out_.push_back(path.utf8_string());
+    return wxDIR_CONTINUE;
+  }
+  wxDirTraverseResult OnDir(const wxString&) override { return wxDIR_CONTINUE; }
+
+ private:
+  std::vector<std::string>& out_;
+};
+
+class MainFrame : public wxFrame {
+ public:
+  MainFrame()
+      : wxFrame(nullptr, wxID_ANY, "GitHub Release Uploader Pro", wxDefaultPosition,
+                wxSize(1180, 840)) {
+    g_frame = this;
+    SetSink();
+    web_ = wxWebView::New(this, wxID_ANY);
+    web_->Bind(wxEVT_WEBVIEW_LOADED, &MainFrame::OnLoaded, this);
+    web_->Bind(wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, &MainFrame::OnScriptMessage, this);
+    Bind(EVT_UI_JSON, &MainFrame::OnUiJson, this);
+    Bind(wxEVT_CLOSE_WINDOW, &MainFrame::OnClose, this);
+
+    const wxString temp = wxStandardPaths::Get().GetTempDir() +
+                          wxFileName::GetPathSeparator() + "gh_uploader_ui.html";
+    {
+      wxFile out(temp, wxFile::write);
+      if (out.IsOpened()) out.Write(wxString::FromUTF8(kUiHtml));
+    }
+    web_->LoadURL("file://" + temp);
+  }
+
+  ~MainFrame() override {
+    std::lock_guard<std::mutex> lock(g_sinkMutex);
+    g_sink = nullptr;
+    g_frame = nullptr;
+  }
+
+ private:
+  static void SetSink() {
+    std::lock_guard<std::mutex> lock(g_sinkMutex);
+    g_sink = [](const json& payload) {
+      if (!g_frame) return;
+      auto* evt = new wxThreadEvent(EVT_UI_JSON);
+      evt->SetPayload(wxString::FromUTF8(payload.dump()));
+      wxQueueEvent(g_frame, evt);
+    };
+  }
+
+  void OnLoaded(wxWebViewEvent&) {
+    const Config cfg = LoadConfig();
+    Emit({{"kind", "config"},
+          {"token", cfg.token},
+          {"repo", cfg.repo},
+          {"tag", cfg.tag},
+          {"workers", cfg.workers}});
+    if (!cfg.token.empty()) {
+      CheckToken(cfg);
+    } else {
+      Emit({{"kind", "auth"},
+            {"status", "signed_out"},
+            {"login", ""},
+            {"message", "Not signed in"}});
+      PostLog("No saved GitHub session yet. The token is stored once and reused next time.");
+      ImportGhToken(true);
+    }
+  }
+
+  void OnScriptMessage(wxWebViewEvent& evt) {
+    const std::string msg = evt.GetString().utf8_string();
+    auto payloadOf = [&msg](size_t prefixLen) {
+      return json::parse(msg.substr(prefixLen), nullptr, false);
+    };
+
+    if (msg == "BROWSE_FILES") {
+      wxFileDialog dlg(this, "Select files to upload", "", "", "All files (*.*)|*.*",
+                       wxFD_OPEN | wxFD_MULTIPLE | wxFD_FILE_MUST_EXIST);
+      if (dlg.ShowModal() == wxID_OK) {
+        wxArrayString paths;
+        dlg.GetPaths(paths);
+        json list = json::array();
+        for (const auto& p : paths) list.push_back(p.utf8_string());
+        Emit({{"kind", "files"}, {"paths", list}});
+      }
+      return;
+    }
+
+    if (msg == "BROWSE_FOLDER") {
+      wxDirDialog dlg(this, "Select a folder to upload", "", wxDD_DEFAULT_STYLE);
+      if (dlg.ShowModal() == wxID_OK) {
+        std::vector<std::string> files;
+        FileCollector collector(files);
+        wxDir dir(dlg.GetPath());
+        dir.Traverse(collector, "*", wxDIR_FILES | wxDIR_DIRS);
+        std::sort(files.begin(), files.end());
+        json list = json::array();
+        for (const auto& f : files) list.push_back(f);
+        Emit({{"kind", "files"}, {"paths", list}});
+      }
+      return;
+    }
+
+    if (msg.rfind("SAVE_CONFIG:", 0) == 0) {
+      json p = payloadOf(strlen("SAVE_CONFIG:"));
+      if (p.is_discarded()) return;
+      Config saved = LoadConfig();
+      saved.repo = p.value("repo", saved.repo);
+      saved.tag = p.value("tag", saved.tag);
+      saved.workers = std::clamp(p.value("workers", saved.workers), 1, kMaxWorkers);
+      const std::string typed = p.value("token", "");
+      if (p.value("persist", true)) saved.token = typed;
+      SaveConfig(saved);
+      return;
+    }
+
+    if (msg == "SIGN_IN_GH") {
+      PostLog("Importing the gh CLI session\u2026");
+      ImportGhToken(false);
+      return;
+    }
+
+    if (msg.rfind("VERIFY_TOKEN:", 0) == 0) {
+      json p = payloadOf(strlen("VERIFY_TOKEN:"));
+      if (p.is_discarded()) return;
+      Config cfg = LoadConfig();
+      cfg.token = p.value("token", "");
+      SaveConfig(cfg);
+      CheckToken(cfg);
+      return;
+    }
+
+    if (msg == "SIGN_OUT") {
+      Config cfg = LoadConfig();
+      cfg.token.clear();
+      SaveConfig(cfg);
+      Emit({{"kind", "auth"},
+            {"status", "signed_out"},
+            {"login", ""},
+            {"message", "Signed out"}});
+      PostLog("Signed out. The saved GitHub token was removed.");
+      return;
+    }
+
+    if (msg == "OPEN_TOKEN_PAGE") {
+      wxLaunchDefaultBrowser(
+          "https://github.com/settings/tokens/new?scopes=repo&description=GitHub%20Release%20"
+          "Uploader%20Pro");
+      return;
+    }
+
+    if (msg.rfind("START_UPLOAD:", 0) == 0) {
+      json p = payloadOf(strlen("START_UPLOAD:"));
+      if (p.is_discarded()) return;
+      Config cfg;
+      cfg.token = p.value("token", "");
+      cfg.repo = p.value("repo", "");
+      cfg.tag = p.value("tag", "");
+      cfg.workers = std::clamp(p.value("workers", 8), 1, kMaxWorkers);
+      if (p.value("persist", true) && !cfg.token.empty()) SaveConfig(cfg);
+      if (cfg.token.empty()) {
+        PostError("A GitHub token is required.");
+        return;
+      }
+
+      std::vector<std::string> paths;
+      if (p.contains("paths") && p["paths"].is_array())
+        for (const auto& v : p["paths"]) paths.push_back(v.get<std::string>());
+      if (paths.empty()) {
+        PostError("No files selected.");
+        return;
+      }
+      if (batch_ && !batch_->done()) {
+        PostError("An upload is already running.");
+        return;
+      }
+      batch_ = std::make_shared<Engine>(cfg.token, cfg.repo, cfg.tag, paths, cfg.workers);
+      batch_->Start();
+      return;
+    }
+
+    if (msg.rfind("LOAD_ASSETS:", 0) == 0) {
+      json p = payloadOf(strlen("LOAD_ASSETS:"));
+      if (p.is_discarded()) return;
+      Config cfg;
+      cfg.token = p.value("token", "");
+      cfg.repo = p.value("repo", "");
+      cfg.tag = p.value("tag", "");
+      LoadAssetsAsync(cfg);
+      return;
+    }
+
+    if (msg.rfind("DELETE_ASSET:", 0) == 0) {
+      json p = payloadOf(strlen("DELETE_ASSET:"));
+      if (p.is_discarded()) return;
+      Config cfg;
+      cfg.token = p.value("token", "");
+      cfg.repo = p.value("repo", "");
+      DeleteAssetAsync(cfg, p.value("assetId", 0LL), p.value("assetName", std::string("asset")));
+      return;
+    }
+  }
+
+  void OnUiJson(wxThreadEvent& evt) { web_->RunScriptAsync("handleEvent(" + evt.GetPayload<std::string>() + ");"); }
+
+  void OnClose(wxCloseEvent& evt) {
+    if (batch_) batch_->Cancel();
+    evt.Skip();
+  }
+
+  wxWebView* web_ = nullptr;
+  std::shared_ptr<Engine> batch_;
+};
+
+class App : public wxApp {
+ public:
+  bool OnInit() override {
+    auto* frame = new MainFrame();
+    frame->Show();
+    return true;
+  }
+};
+
+}  // namespace
+
+// -------------------------------------------------------------- cli mode ---
+
+namespace {
+
+int RunCli(int argc, char** argv) {
+  std::string repo, tag, token;
+  int workers = 8;
+  std::vector<std::string> paths;
+  for (int i = 2; i < argc; ++i) {
+    const std::string a = argv[i];
+    auto next = [&](const char* name) -> std::string {
+      if (i + 1 < argc) return argv[++i];
+      std::fprintf(stderr, "Missing value for %s\n", name);
+      std::exit(2);
+    };
+    if (a == "--repo")
+      repo = next("--repo");
+    else if (a == "--tag")
+      tag = next("--tag");
+    else if (a == "--token")
+      token = next("--token");
+    else if (a == "--workers")
+      workers = std::atoi(next("--workers").c_str());
+    else if (a == "--verify")
+      continue;
+    else
+      paths.push_back(a);
+  }
+  const Config cfg = LoadConfig();
+  if (token.empty()) token = cfg.token;
+  if (repo.empty()) repo = cfg.repo;
+  if (tag.empty()) tag = cfg.tag;
+
+  json configOut;
+  bool verifyOnly = false;
+  for (int i = 2; i < argc; ++i)
+    if (std::strcmp(argv[i], "--verify") == 0) verifyOnly = true;
+
+  if (verifyOnly) {
+    HttpResponse r = HttpRequest("GET", std::string(kApiBase) + "/user", token);
+    json j = json::parse(r.body, nullptr, false);
+    std::printf("{\"code\": %ld, \"login\": \"%s\", \"error\": \"%s\"}\n", r.code,
+                j.is_object() && j.contains("login") ? j["login"].get<std::string>().c_str() : "",
+                r.err.c_str());
+    return r.code == 200 ? 0 : 1;
+  }
+
+  if (token.empty() || repo.empty() || tag.empty() || paths.empty()) {
+    std::fprintf(stderr,
+                 "Usage: github-release-uploader --cli --repo owner/name --tag TAG [--workers N] "
+                 "FILE...\n");
+    return 2;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(g_sinkMutex);
+    g_sink = [](const json& p) {
+      const std::string kind = p.value("kind", "");
+      if (kind == "log") {
+        std::printf("%s\n", p.value("msg", "").c_str());
+      } else if (kind == "aggregate") {
+        std::printf("\r[combined %s  eta %s  active %d]   ", p.value("speed", "").c_str(),
+                    p.value("eta", "").c_str(), p.value("active", 0));
+        std::fflush(stdout);
+      } else if (kind == "done") {
+        std::printf("\n%s\n", p.value("msg", "").c_str());
+      }
+    };
+  }
+  auto engine = std::make_shared<Engine>(token, repo, tag, paths, workers);
+  engine->RunBlocking();
+  return engine->failed() == 0 ? 0 : 1;
+}
+
+}  // namespace
+
+wxIMPLEMENT_APP_NO_MAIN(App);
+
+int main(int argc, char** argv) {
+  curl_global_init(CURL_GLOBAL_DEFAULT);
+  int rc = 0;
+  if (argc > 1 && std::strcmp(argv[1], "--cli") == 0) {
+    rc = RunCli(argc, argv);
+  } else {
+    rc = wxEntry(argc, argv);
+  }
+  curl_global_cleanup();
+  return rc;
+}

@@ -1,0 +1,52 @@
+pkgname=github-release-uploader
+pkgver=1.2.0
+pkgrel=1
+pkgdesc="GitHub Release Uploader Pro - parallel release asset uploads with a saved GitHub session"
+arch=('x86_64')
+url="https://github.com/Methusan105/archconfig"
+license=('MIT')
+depends=('wxwidgets-gtk3' 'webkit2gtk-4.1' 'curl' 'nlohmann-json')
+makedepends=('gcc' 'python')
+options=(!strip)
+source=("main.cpp" "ui.html" "github-release-uploader.svg")
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+	cd "$srcdir"
+	python3 - <<'PY'
+html = open('ui.html', encoding='utf-8').read()
+assert ')UIHTML' not in html
+with open('ui_html.h', 'w', encoding='utf-8') as out:
+    out.write('// Generated from ui.html by the PKGBUILD. Do not edit.\n')
+    out.write('static const char* kUiHtml = R"UIHTML(')
+    out.write(html)
+    out.write(')UIHTML";\n')
+PY
+}
+
+build() {
+	cd "$srcdir"
+	g++ -O2 -std=c++17 -Wall \
+		$(wx-config --cxxflags) \
+		main.cpp -o github-release-uploader \
+		$(wx-config --libs webview,core,base) \
+		-lcurl -pthread
+}
+
+package() {
+	install -Dm755 "$srcdir/github-release-uploader" "$pkgdir/usr/bin/github-release-uploader"
+	install -Dm644 "$srcdir/github-release-uploader.svg" \
+		"$pkgdir/usr/share/icons/hicolor/scalable/apps/github-release-uploader.svg"
+	install -d "$pkgdir/usr/share/applications"
+	cat > "$pkgdir/usr/share/applications/github-release-uploader.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=GitHub Release Uploader Pro
+Comment=Upload assets to GitHub releases with parallel transfers
+Exec=github-release-uploader
+Icon=github-release-uploader
+Terminal=false
+Categories=Development;Utility;
+Keywords=github;release;upload;c++
+EOF
+}
