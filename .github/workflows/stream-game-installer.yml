@@ -47,7 +47,7 @@ jobs:
           x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra \
             -static -static-libgcc -static-libstdc++ -Ithird_party \
             win_client.cpp -o GameInstaller.exe \
-            -lwinhttp -lws2_32 -lshell32
+            -lwinhttp -lws2_32 -lshell32 -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -luser32
           x86_64-w64-mingw32-strip GameInstaller.exe
           file GameInstaller.exe
           ls -l GameInstaller.exe

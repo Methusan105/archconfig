@@ -17,6 +17,7 @@ int main() {
 
 #include "win_compat.hpp"
 #include "launcher_html.hpp"
+#include "win_gui.cpp"
 
 #include <nlohmann/json.hpp>
 
@@ -726,7 +727,7 @@ int run_ui(const std::string& repo, int port) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
-    std::string mode = args.empty() ? "--menu" : args[0];
+    std::string mode = args.empty() ? "--gui" : args[0];
     std::string repo = "Methusan105/Games-and-Programs";
     int port = 8477;
 
@@ -738,6 +739,36 @@ int main(int argc, char** argv) {
     if (mode == "--version") {
         std::cout << "GameInstaller " << kVersion << std::endl;
         return 0;
+    }
+    if (mode == "--gui") {
+        gui::State state;
+        state.load = [](gui::State& self) {
+            ListView_DeleteAllItems(self.games);
+            self.items.clear();
+            const json games = list_releases("Methusan105/Games-and-Programs");
+            for (const auto& entry : games) {
+                if (!entry.value("installable", false)) continue;
+                gui::Game game;
+                game.title = gui::wide(entry.value("name", std::string()));
+                game.tag = gui::wide(entry.value("tag", std::string()));
+                game.meta = gui::wide(std::to_string(entry.value("parts", 0)) + " parts  " +
+                                      std::to_string(entry.value("size", uint64_t {0}) >> 20) + " MiB");
+                game.manifest = gui::wide(entry.value("manifest", std::string()));
+                self.items.push_back(game);
+                LVITEMW item {};
+                item.mask = LVIF_TEXT;
+                item.iItem = static_cast<int>(self.items.size()) - 1;
+                item.pszText = const_cast<wchar_t*>(L"");
+                ListView_InsertItem(self.games, &item);
+            }
+        };
+        state.install = [](gui::State& self, const gui::Game& game, const std::wstring& folder) {
+            gui::log_line(self, L"  installing " + game.title + L" into " + folder);
+            std::thread([manifest = gui::narrow(game.manifest), dir = gui::narrow(folder)] {
+                do_install(manifest, dir);
+            }).detach();
+        };
+        return gui::run(state);
     }
     if (mode == "--menu") return run_menu(repo, port);
     if (mode == "--ui") return run_ui(repo, port);
@@ -756,7 +787,8 @@ int main(int argc, char** argv) {
         return do_install(args[1], args[2]);
     }
     std::cout << "GameInstaller " << kVersion << "\n"
-              << "  --menu (default)  the console menu\n"
+              << "  --gui (default)   the window\n"
+              << "  --menu            the console menu\n"
               << "  --ui [--port N] [--repo OWNER/NAME]\n"
               << "  --pack <folder> <out> <part-mb>\n"
               << "  --install <manifest> <folder>\n";
