@@ -65,6 +65,7 @@ param(
     [string]$Link,
     [string]$Requires,
     [string]$BatchParent,
+    [switch]$NoBrowser,
     [string]$TarPath = "tar.exe",
     [int]$Port = 8477,
     [string]$Repo = "Methusan105/Games-and-Programs"
@@ -78,7 +79,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.31"
+$script:Version = "5.23.32"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -1020,7 +1021,8 @@ fetch("/api/home").then(r => r.json()).then(r => { if (r.home && !$("dir").value
 # The Linux launcher offers a numbered menu; without one the script used to jump
 # straight into the window with no way to pack, check or install from the keyboard.
 function Invoke-Menu {
-    param([string]$Repository = "Methusan105/Games-and-Programs", [int]$Port = 8477)
+    param([string]$Repository = "Methusan105/Games-and-Programs", [int]$Port = 8477,
+          [switch]$NoBrowser)
 
     while ($true) {
         $style = Get-Style
@@ -1039,7 +1041,7 @@ function Invoke-Menu {
 
         switch ($choice) {
             "0" { return }
-            "1" { Invoke-LauncherUi -Repository $Repository -Port $Port }
+            "1" { Invoke-LauncherUi -Repository $Repository -Port $Port -NoBrowser:$NoBrowser }
             "2" { Invoke-PackGame }
             "3" {
                 $version = Read-Host "  Version this update brings (blank to skip)"
@@ -1057,7 +1059,8 @@ function Invoke-Menu {
 }
 
 function Invoke-LauncherUi {
-    param([string]$Repository = "Methusan105/Games-and-Programs", [int]$Port = 8477)
+    param([string]$Repository = "Methusan105/Games-and-Programs", [int]$Port = 8477,
+          [switch]$NoBrowser)
 
     # An older launcher may still hold the port; walk forward instead of failing with
     # a message the console window closes over.
@@ -1077,10 +1080,17 @@ function Invoke-LauncherUi {
 
     $url = "http://127.0.0.1:$Port/"
     Write-Host "  Stream Game Installer launcher`n  $url`n  Ctrl-C to stop`n"
-    try {
-        if ([System.Environment]::OSVersion.Platform -eq 'Win32NT') { Start-Process $url | Out-Null }
-        else { & xdg-open $url 2>$null | Out-Null }
-    } catch { }
+    if ($NoBrowser) {
+        Write-Host "  open $url yourself (-NoBrowser was passed)`n"
+    } else {
+        try {
+            if ([System.Environment]::OSVersion.Platform -eq 'Win32NT') { Start-Process $url | Out-Null }
+            else { & xdg-open $url 2>$null | Out-Null }
+            Write-Host "  opened $url in your browser`n"
+        } catch {
+            Write-Host "  could not open a browser: $($_.Exception.Message)`n  open $url yourself`n"
+        }
+    }
 
     $state = @{ Child = $null; Dir = ""; Total = [uint64]0; Rate = 0.0; Last = [uint64]0
                 LastAt = Get-Date; Error = ""; Done = $false }
@@ -2404,9 +2414,9 @@ switch ($Mode) {
     "install" { Invoke-StreamInstall -InputSource $InputSource -InstallDir $InstallDir }
     "speedtest" { Invoke-SpeedTest -InputSource $InputSource }
     "check" { Invoke-UpdateCheck -InputSource $InputSource -InstallDir $InstallDir }
-    "ui" { Invoke-LauncherUi -Repository $Repo -Port $Port }
+    "ui" { Invoke-LauncherUi -Repository $Repo -Port $Port -NoBrowser:$NoBrowser }
     default {
-        Invoke-Menu -Repository $Repo -Port $Port
+        Invoke-Menu -Repository $Repo -Port $Port -NoBrowser:$NoBrowser
         exit 0
     }
     "menu-cli" {
