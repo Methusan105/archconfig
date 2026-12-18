@@ -1223,6 +1223,7 @@ class MainFrame : public wxFrame {
               "download: typeof startDownload, "
               "releases: typeof loadReleases, "
               "dlPage: !!document.getElementById('page-download'), "
+              "uploadClick: (() => { try { startUpload(); return 'ok'; } catch (e) { return 'throw: ' + e.message; } })(), "
               "tokenSaved: document.getElementById('token').value.length > 0, "
               "workers: document.getElementById('workers').value, "
               "combined: document.querySelector('.stat-cap').textContent}));");

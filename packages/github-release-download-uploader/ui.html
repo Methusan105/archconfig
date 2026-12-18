@@ -373,7 +373,7 @@ function scheduleSave() {
 });
 function startUpload() {
   const f = readFields();
-  if (!f.token || !f.repo || !f.tag || !f.paths.length) {
+  if (!f.token || !f.repo || !f.tag || !selectedPaths.length) {
     if (!f.token) { showToast('Sign in with GitHub, or paste a token.', 'error'); return; }
     if (!f.repo || !f.tag) { showToast('Repository and release tag are required.', 'error'); return; }
     showToast('Select files or a folder first.', 'error');
