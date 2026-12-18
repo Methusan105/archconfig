@@ -640,7 +640,6 @@ class Engine : public std::enable_shared_from_this<Engine> {
   }
 
   double Tick(SteadyClock::time_point now, double previousAggregate) {
-    double aggregate = 0.0;
     uint64_t inFlight = 0;
     for (auto& kv : active_) {
       Xfer* x = kv.second;
@@ -662,7 +661,6 @@ class Engine : public std::enable_shared_from_this<Engine> {
         const double eased = x->speed * 0.85 + windowRate * 0.15;
         x->speed = x->sent >= x->total ? std::max(windowRate, eased * 0.5) : eased;
       }
-      aggregate += x->speed;
       inFlight += x->sent;
 
       const double pct =
@@ -678,11 +676,25 @@ class Engine : public std::enable_shared_from_this<Engine> {
     }
 
     const bool busy = !active_.empty();
-    const double shown =
-        busy ? aggregate : (previousAggregate > 0.0 ? previousAggregate * 0.5 : 0.0);
-
     const double doneBytes =
         static_cast<double>(completedBytes_) + static_cast<double>(inFlight);
+
+    // Combined speed is measured on the batch as a whole: bytes confirmed
+    // across every transfer over a sliding window, so a burst on one
+    // connection cannot inflate or starve the figure.
+    batchSamples_.emplace_back(now, static_cast<uint64_t>(doneBytes));
+    while (batchSamples_.size() > 1 &&
+           std::chrono::duration<double>(now - batchSamples_.front().first).count() > 3.0)
+      batchSamples_.pop_front();
+    const auto& batchOldest = batchSamples_.front();
+    const double batchWindow =
+        std::chrono::duration<double>(now - batchOldest.first).count();
+    double windowSpeed = 0.0;
+    if (batchWindow > 0.05 && doneBytes >= static_cast<double>(batchOldest.second))
+      windowSpeed = (doneBytes - static_cast<double>(batchOldest.second)) / batchWindow;
+    double shown = busy || previousAggregate > 0.0 ? previousAggregate * 0.6 + windowSpeed * 0.4
+                                                    : 0.0;
+    if (!busy) shown *= 0.5;
     const double pctOverall =
         totalBytes_ ? 100.0 * doneBytes / static_cast<double>(totalBytes_) : 0.0;
     const double remaining = totalBytes_ ? static_cast<double>(totalBytes_) - doneBytes : 0.0;
@@ -704,6 +716,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
   std::deque<Xfer*> queue_;
   std::map<CURL*, Xfer*> active_;
   std::map<std::string, long long> existingAssets_;
+  std::deque<std::pair<SteadyClock::time_point, uint64_t>> batchSamples_;
   uint64_t totalBytes_ = 0;
   uint64_t completedBytes_ = 0;
   int uploaded_ = 0;
@@ -781,6 +794,7 @@ class MainFrame : public wxFrame {
     g_frame = this;
     SetSink();
     web_ = wxWebView::New(this, wxID_ANY);
+    web_->AddScriptMessageHandler("wx");
     web_->Bind(wxEVT_WEBVIEW_LOADED, &MainFrame::OnLoaded, this);
     web_->Bind(wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, &MainFrame::OnScriptMessage, this);
     Bind(EVT_UI_JSON, &MainFrame::OnUiJson, this);
@@ -793,6 +807,20 @@ class MainFrame : public wxFrame {
       if (out.IsOpened()) out.Write(wxString::FromUTF8(kUiHtml));
     }
     web_->LoadURL("file://" + temp);
+
+    if (std::getenv("GHRU_SELFTEST")) {
+      std::thread([this]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        wxTheApp->CallAfter([this]() {
+          web_->RunScriptAsync(
+              "window.wx.postMessage('SELFTEST:' + JSON.stringify({ready: typeof handleEvent, "
+              "session: document.getElementById('sess-txt').textContent, "
+              "tokenSaved: document.getElementById('token').value.length > 0, "
+              "workers: document.getElementById('workers').value, "
+              "combined: document.querySelector('.stat-cap').textContent}));");
+        });
+      }).detach();
+    }
   }
 
   ~MainFrame() override {
@@ -807,12 +835,16 @@ class MainFrame : public wxFrame {
     g_sink = [](const json& payload) {
       if (!g_frame) return;
       auto* evt = new wxThreadEvent(EVT_UI_JSON);
-      evt->SetPayload(wxString::FromUTF8(payload.dump()));
+      evt->SetPayload(payload.dump());
       wxQueueEvent(g_frame, evt);
     };
   }
 
   void OnLoaded(wxWebViewEvent&) {
+    if (std::getenv("GHRU_SELFTEST")) {
+      std::fprintf(stderr, "[selftest] webview loaded\n");
+      std::fflush(stderr);
+    }
     const Config cfg = LoadConfig();
     Emit({{"kind", "config"},
           {"token", cfg.token},
@@ -833,6 +865,19 @@ class MainFrame : public wxFrame {
 
   void OnScriptMessage(wxWebViewEvent& evt) {
     const std::string msg = evt.GetString().utf8_string();
+    if (std::getenv("GHRU_SELFTEST")) {
+      std::fprintf(stderr, "[selftest] message: %s\n", msg.substr(0, 200).c_str());
+      std::fflush(stderr);
+    }
+
+    // GHRU_SELFTEST=1: have the page report its wiring back and exit.
+    if (msg.rfind("SELFTEST:", 0) == 0) {
+      std::printf("%s\n", msg.c_str());
+      std::fflush(stdout);
+      Close(true);
+      return;
+    }
+
     auto payloadOf = [&msg](size_t prefixLen) {
       return json::parse(msg.substr(prefixLen), nullptr, false);
     };
@@ -965,7 +1010,12 @@ class MainFrame : public wxFrame {
     }
   }
 
-  void OnUiJson(wxThreadEvent& evt) { web_->RunScriptAsync("handleEvent(" + evt.GetPayload<std::string>() + ");"); }
+  void OnUiJson(wxThreadEvent& evt) {
+    wxString script = "handleEvent(";
+    script += wxString::FromUTF8(evt.GetPayload<std::string>());
+    script += ");";
+    web_->RunScriptAsync(script);
+  }
 
   void OnClose(wxCloseEvent& evt) {
     if (batch_) batch_->Cancel();
