@@ -78,7 +78,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.30"
+$script:Version = "5.23.31"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -1059,8 +1059,21 @@ function Invoke-Menu {
 function Invoke-LauncherUi {
     param([string]$Repository = "Methusan105/Games-and-Programs", [int]$Port = 8477)
 
-    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
-    try { $listener.Start() } catch { Write-Error "Port $Port is busy; pass -Port N"; exit 1 }
+    # An older launcher may still hold the port; walk forward instead of failing with
+    # a message the console window closes over.
+    $listener = $null
+    $chosen = $Port
+    for ($attempt = 0; $attempt -lt 12 -and -not $listener; $attempt++) {
+        $chosen = $Port + $attempt
+        $candidate = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $chosen)
+        try {
+            $candidate.Start()
+            $listener = $candidate
+        } catch {
+            if ($chosen -eq $Port + 11) { Write-Error "No free port near $Port; pass -Port N"; exit 1 }
+        }
+    }
+    $Port = $chosen
 
     $url = "http://127.0.0.1:$Port/"
     Write-Host "  Stream Game Installer launcher`n  $url`n  Ctrl-C to stop`n"
@@ -1161,6 +1174,9 @@ function Invoke-LauncherUi {
         try {
             if ($path -eq "/" -or $path -eq "/index.html") {
                 Send-Response -Stream $stream -Code 200 -Type "text/html; charset=utf-8" -Body $script:LauncherHtml
+            }
+            elseif ($path -eq "/api/ping") {
+                Send-Json -Stream $stream -Value @{ ok = $true; version = $script:Version }
             }
             elseif ($path -eq "/api/caps") {
                 Send-Json -Stream $stream -Value @{ connections = $false; pause = $false }
