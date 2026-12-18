@@ -1,1 +1,0 @@
-/home/methu/.capy/worktrees/jam_01M9DMQMZHT6RRR1SF9D4ETAEC/archconfig/github-release-uploader/main.cpp
