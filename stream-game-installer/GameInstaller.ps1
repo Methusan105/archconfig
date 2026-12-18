@@ -79,7 +79,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.33"
+$script:Version = "5.23.34"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -231,6 +231,67 @@ function Show-Progress {
 }
 
 # ------------------------- Tar member scanning -------------------------
+
+# The scanner runs for every byte that streams past, and a PowerShell class costs a
+# core to do it: 286 MiB took 14 s of CPU. The same logic compiled once is free by
+# comparison. The PowerShell class stays as the fallback for a locked-down host.
+try {
+    Add-Type -TypeDefinition @'
+using System;
+public sealed class TarScannerCore {
+    private readonly byte[] block = new byte[512];
+    private long position, blockStart, lastHeader;
+    private int headers, filled;
+    private bool have;
+    public bool Have { get { return have; } }
+    public long LastHeader { get { return lastHeader; } }
+    public int Headers { get { return headers; } }
+    public void Reset(long offset) {
+        position = offset - (offset % 512);
+        blockStart = position;
+        filled = 0;
+        lastHeader = 0;
+        headers = 0;
+        have = false;
+    }
+    private static bool IsHeader(byte[] b) {
+        if (b[257] != (byte)'u' || b[258] != (byte)'s' || b[259] != (byte)'t' ||
+            b[260] != (byte)'a' || b[261] != (byte)'r') return false;
+        long stored = 0; bool digits = false;
+        for (int i = 148; i < 156; i++) {
+            int c = b[i];
+            if (c == 0 || c == 32) break;
+            if (c < 48 || c > 55) return false;
+            digits = true;
+            stored = stored * 8 + (c - 48);
+        }
+        if (!digits) return false;
+        long sum = 0;
+        for (int i = 0; i < 512; i++) sum += (i >= 148 && i < 156) ? 32 : b[i];
+        return sum == stored;
+    }
+    public void Feed(byte[] data, int count) {
+        int index = 0;
+        while (index < count) {
+            int take = Math.Min(count - index, 512 - filled);
+            Array.Copy(data, index, block, filled, take);
+            filled += take;
+            index += take;
+            position += take;
+            if (filled == 512) {
+                if (IsHeader(block)) {
+                    lastHeader = blockStart;
+                    have = true;
+                    headers++;
+                }
+                blockStart += 512;
+                filled = 0;
+            }
+        }
+    }
+}
+'@
+} catch { }
 
 class TarScanner {
     [long]$Position = 0
@@ -1538,7 +1599,7 @@ function Resolve-ManifestSource {
                 }
             }
 
-            $result.DownloadBaseUrl = $Src -replace '/releases/(tag|download)/[^/]+.*$', '/releases/download/' + $result.Tag + '/'
+            $result.DownloadBaseUrl = $Src -replace '/releases/(tag|download)/[^/]+.*$', ('/releases/download/' + $result.Tag + '/')
             $result.ManifestUrl = $result.DownloadBaseUrl + "game_installer.json"
         } else {
             $result.ManifestUrl = $Src
@@ -2024,7 +2085,7 @@ function Invoke-StreamInstall {
         $tarStdin.Write($endOfArchive, 0, $endOfArchive.Length)
     }
 
-    $scanner = [TarScanner]::new()
+    $scanner = if ("TarScannerCore" -as [type]) { [TarScannerCore]::new() } else { [TarScanner]::new() }
     $bytesProcessed = [uint64]0
     $startTime = [System.Diagnostics.Stopwatch]::StartNew()
     $lastPrint = [System.Diagnostics.Stopwatch]::StartNew()
