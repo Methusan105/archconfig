@@ -654,6 +654,8 @@ void serve(int listener, const std::string& repo) {
     }
 }
 
+int run_ui(const std::string& repo, int port);
+
 std::string ask(const std::string& prompt) {
     std::cout << prompt << std::flush;
     std::string line;

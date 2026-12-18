@@ -296,7 +296,7 @@ int run(State& state) {
     window_class.lpfnWndProc = window_proc;
     window_class.hInstance = GetModuleHandleW(nullptr);
     window_class.lpszClassName = L"StreamGameInstaller";
-    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    window_class.hCursor = LoadCursorA(nullptr, IDC_ARROW);
     window_class.hbrBackground = CreateSolidBrush(kBg);
     RegisterClassW(&window_class);
 
