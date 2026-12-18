@@ -2456,6 +2456,49 @@ void serve_client(int fd, const std::string& method, const std::string& path,
 }
 
 int run_gtk_window(const std::string& repo);
+int run_webview_window(const std::string& title, const std::string& url);
+
+// Runs the launcher page in a WebKitGTK window: the server is started as a child of
+// this process on a free port, and the view loads exactly what a browser would.
+int run_page_window(const std::string& repo) {
+    for (int port = kDefaultUiPort; port < kDefaultUiPort + 12; ++port) {
+        const pid_t child = fork();
+        if (child == 0) {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGQUIT, SIG_DFL);
+            const std::string text = std::to_string(port);
+            execl("/proc/self/exe", "stream_install", "--ui", "--repo", repo.c_str(),
+                  "--port", text.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        if (child < 0) return -1;
+
+        int listener = -1;
+        for (int attempt = 0; attempt < 60 && listener < 0; ++attempt) {
+            struct timespec pause_time {0, 50000000};
+            nanosleep(&pause_time, nullptr);
+            listener = socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in address {};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(static_cast<uint16_t>(port));
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (connect(listener, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+                close(listener);
+                listener = -1;
+            }
+        }
+        if (listener < 0) {
+            kill(child, SIGTERM);
+            continue;
+        }
+        close(listener);
+        const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
+        const int result = run_webview_window("Stream Game Installer", url);
+        kill(child, SIGTERM);
+        return result;
+    }
+    return -1;
+}
 
 // One Ctrl-C asks the running transfers to stop; a second one quits the launcher.
 volatile sig_atomic_t g_launcher_interrupts = 0;
@@ -2617,6 +2660,7 @@ int main(int argc, char* argv[]) {
     bool force_reinstall = false;
     bool ui_mode = false;
     bool gui_mode = false;
+    bool webview_mode = false;
     bool ask_install = false;
     bool status_mode = false;
     int ui_port = kDefaultUiPort;
@@ -2642,6 +2686,10 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--gui") {
             gui_mode = true;
+            continue;
+        }
+        if (arg == "--webview") {
+            webview_mode = true;
             continue;
         }
         if (arg == "--repair") {
@@ -2714,7 +2762,14 @@ int main(int argc, char* argv[]) {
 
     // With no arguments: a window if one can be drawn, the browser otherwise.
     if (args.empty() && !ask_install && !ui_mode) {
-        if (run_gtk_window(ui_repo) == 0) return 0;
+        if (run_page_window(ui_repo) == 0) return 0;
+    }
+    if (webview_mode) {
+        if (run_page_window(ui_repo) != 0) {
+            std::cerr << "  this build has no WebKit window; use --ui" << std::endl;
+            return 1;
+        }
+        return 0;
     }
     if (gui_mode) {
         if (run_gtk_window(ui_repo) != 0) {
