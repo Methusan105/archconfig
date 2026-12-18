@@ -90,6 +90,18 @@ inline int fd_accept(int listener, void* address, int* length) {
     return static_cast<int>(s);
 }
 
+inline int fd_bind_listen(int fd, int port) {
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int one = 1;
+    setsockopt(static_cast<SOCKET>(static_cast<unsigned long long>(fd)), SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&one), sizeof one);
+    return bind(static_cast<SOCKET>(static_cast<unsigned long long>(fd)),
+                reinterpret_cast<sockaddr*>(&address), sizeof address);
+}
+
 inline int fd_listen(int fd, int backlog) {
     return listen(static_cast<SOCKET>(static_cast<unsigned long long>(fd)), backlog);
 }
