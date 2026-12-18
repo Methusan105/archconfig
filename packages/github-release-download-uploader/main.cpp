@@ -690,6 +690,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
   }
 
   double Tick(SteadyClock::time_point now, double previousAggregate) {
+    json events = json::array();
     uint64_t inFlight = 0;
     for (auto& kv : active_) {
       Xfer* x = kv.second;
@@ -717,12 +718,12 @@ class Engine : public std::enable_shared_from_this<Engine> {
           x->total ? 100.0 * static_cast<double>(x->sent) / static_cast<double>(x->total) : 0.0;
       const double remaining = static_cast<double>(x->total - std::min(x->sent, x->total));
       const double eta = x->speed > 1.0 ? remaining / x->speed : -1.0;
-      Emit({{"kind", "progress"},
-            {"id", x->id},
-            {"name", x->name},
-            {"pct", std::round(pct * 10.0) / 10.0},
-            {"speed", FormatSpeed(x->speed)},
-            {"eta", FormatEta(eta)}});
+      events.push_back({{"kind", "progress"},
+                        {"id", x->id},
+                        {"name", x->name},
+                        {"pct", std::round(pct * 10.0) / 10.0},
+                        {"speed", FormatSpeed(x->speed)},
+                        {"eta", FormatEta(eta)}});
     }
 
     const bool busy = !active_.empty();
@@ -750,12 +751,13 @@ class Engine : public std::enable_shared_from_this<Engine> {
     const double remaining = totalBytes_ ? static_cast<double>(totalBytes_) - doneBytes : 0.0;
     const double eta = shown > 1.0 ? remaining / shown : -1.0;
 
-    Emit({{"kind", "aggregate"},
-          {"speed", FormatSpeed(shown)},
-          {"eta", FormatEta(eta)},
-          {"active", static_cast<int>(active_.size())},
-          {"workers", workers_}});
-    Emit({{"kind", "overall"}, {"pct", std::round(pctOverall * 10.0) / 10.0}});
+    events.push_back({{"kind", "aggregate"},
+                      {"speed", FormatSpeed(shown)},
+                      {"eta", FormatEta(eta)},
+                      {"active", static_cast<int>(active_.size())},
+                      {"workers", workers_}});
+    events.push_back({{"kind", "overall"}, {"pct", std::round(pctOverall * 10.0) / 10.0}});
+    Emit({{"kind", "batch"}, {"events", events}});
     return shown;
   }
 
@@ -1073,6 +1075,7 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
   }
 
   double Tick(SteadyClock::time_point now, double previous) {
+    json events = json::array();
     uint64_t inFlight = 0;
     for (auto& kv : active_) {
       DXfer* x = kv.second;
@@ -1092,12 +1095,12 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
           x->total ? 100.0 * static_cast<double>(x->got) / static_cast<double>(x->total) : 0.0;
       const double remaining = static_cast<double>(x->total > x->got ? x->total - x->got : 0);
       const double eta = x->speed > 1.0 ? remaining / x->speed : -1.0;
-      Emit({{"kind", "dlprogress"},
-            {"id", x->id},
-            {"name", x->name},
-            {"pct", std::round(pct * 10.0) / 10.0},
-            {"speed", FormatSpeed(x->speed)},
-            {"eta", FormatEta(eta)}});
+      events.push_back({{"kind", "dlprogress"},
+                        {"id", x->id},
+                        {"name", x->name},
+                        {"pct", std::round(pct * 10.0) / 10.0},
+                        {"speed", FormatSpeed(x->speed)},
+                        {"eta", FormatEta(eta)}});
     }
 
     const bool busy = !active_.empty();
@@ -1116,13 +1119,14 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
     const double pctOverall =
         totalBytes_ ? 100.0 * doneBytes / static_cast<double>(totalBytes_) : 0.0;
     const double left = totalBytes_ ? static_cast<double>(totalBytes_) - doneBytes : 0.0;
-    Emit({{"kind", "dlaggregate"},
-          {"speed", FormatSpeed(shown)},
-          {"eta", FormatEta(shown > 1.0 ? left / shown : -1.0)},
-          {"done", FormatSize(doneBytes)},
-          {"total", FormatSize(static_cast<double>(totalBytes_))},
-          {"active", static_cast<int>(active_.size())}});
-    Emit({{"kind", "dloverall"}, {"pct", std::round(pctOverall * 10.0) / 10.0}});
+    events.push_back({{"kind", "dlaggregate"},
+                      {"speed", FormatSpeed(shown)},
+                      {"eta", FormatEta(shown > 1.0 ? left / shown : -1.0)},
+                      {"done", FormatSize(doneBytes)},
+                      {"total", FormatSize(static_cast<double>(totalBytes_))},
+                      {"active", static_cast<int>(active_.size())}});
+    events.push_back({{"kind", "dloverall"}, {"pct", std::round(pctOverall * 10.0) / 10.0}});
+    Emit({{"kind", "batch"}, {"events", events}});
     return shown;
   }
 
@@ -1259,15 +1263,24 @@ class MainFrame : public wxFrame {
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
         wxTheApp->CallAfter([this]() {
           web_->RunScriptAsync(
-              "window.wx.postMessage('SELFTEST:' + JSON.stringify({ready: typeof handleEvent, "
-              "session: document.getElementById('sess-txt').textContent, "
-              "download: typeof startDownload, "
-              "releases: typeof loadReleases, "
-              "dlPage: !!document.getElementById('page-download'), "
-              "uploadClick: (() => { try { startUpload(); return 'ok'; } catch (e) { return 'throw: ' + e.message; } })(), "
-              "tokenSaved: document.getElementById('token').value.length > 0, "
-              "workers: document.getElementById('workers').value, "
-              "combined: document.querySelector('.stat-cap').textContent}));");
+              "handleEvent({kind:'batch', events:["
+              "{kind:'progress', id:99, name:'probe.bin', pct:50, speed:'1.0 MB/s', eta:'2s'},"
+              "{kind:'aggregate', speed:'1.0 MB/s', eta:'2s', active:1, workers:4},"
+              "{kind:'overall', pct:50}]});"
+              "let click = 'n/a';"
+              "try { startUpload(); click = 'ok'; } catch (e) { click = 'throw: ' + e.message; }"
+              "requestAnimationFrame(() => requestAnimationFrame(() => {"
+              "  const fill = document.querySelector('#active-uploads .upload-fill');"
+              "  window.wx.postMessage('SELFTEST:' + JSON.stringify({"
+              "    ready: typeof handleEvent, click: click,"
+              "    session: document.getElementById('sess-txt').textContent,"
+              "    download: typeof startDownload, releases: typeof loadReleases,"
+              "    dlPage: !!document.getElementById('page-download'),"
+              "    tokenSaved: document.getElementById('token').value.length > 0,"
+              "    fill: fill ? fill.style.transform : 'missing',"
+              "    rowText: document.querySelector('#active-uploads .upload-meta').textContent"
+              "  }));"
+              "}));");
         });
       }).detach();
     }

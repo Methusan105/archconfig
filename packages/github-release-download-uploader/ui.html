@@ -438,26 +438,49 @@ function renderAssets(assets) {
       <button class="btn btn-sm btn-danger" data-id="${a.id}" data-name="${escapeHtml(a.name)}" onclick="deleteAsset(this)">Delete</button>
     </div>`).join('');
 }
+const uploadRows = new Map();
+function rowNodes(containerId, cache, id, name) {
+  let node = cache.get(id);
+  if (node) return node;
+  const row = document.createElement('div');
+  row.className = 'upload-row';
+  const top = document.createElement('div');
+  top.className = 'upload-top';
+  const nameEl = document.createElement('span');
+  nameEl.className = 'upload-name';
+  nameEl.textContent = name;
+  const meta = document.createElement('span');
+  meta.className = 'upload-meta';
+  const track = document.createElement('div');
+  track.className = 'upload-track';
+  const fill = document.createElement('div');
+  fill.className = 'upload-fill';
+  top.append(nameEl, meta);
+  track.appendChild(fill);
+  row.append(top, track);
+  document.getElementById(containerId).appendChild(row);
+  node = { row, meta, fill, metaText: '' };
+  cache.set(id, node);
+  return node;
+}
+function paintRow(cache, id, name, pct, speed, eta) {
+  const container = cache === uploadRows ? 'active-uploads' : 'dl-active';
+  const node = rowNodes(container, cache, id, name);
+  const text = `${speed} | ETA: ${eta}`;
+  if (text !== node.metaText) { node.meta.textContent = text; node.metaText = text; }
+  node.fill.style.transform = `scaleX(${Math.max(0, Math.min(100, pct)) / 100})`;
+}
 function updateActiveUploadRow(id, name, pct, speed, eta) {
-  let row = document.getElementById('upload-row-' + id);
-  if (!row) {
-    row = document.createElement('div');
-    row.id = 'upload-row-' + id;
-    row.className = 'upload-row';
-    document.getElementById('active-uploads').appendChild(row);
-  }
-  row.innerHTML = `
-    <div class="upload-top">
-      <span class="upload-name">${escapeHtml(name)}</span>
-      <span class="upload-meta">${speed} | ETA: ${eta}</span>
-    </div>
-    <div class="upload-track"><div class="upload-fill" style="width:${pct}%"></div></div>`;
+  paintRow(uploadRows, id, name, pct, speed, eta);
 }
 function removeActiveUploadRow(id) {
-  const row = document.getElementById('upload-row-' + id);
-  if (row) row.remove();
+  const node = uploadRows.get(id);
+  if (node) { node.row.remove(); uploadRows.delete(id); }
 }
-function clearActiveRows() { document.getElementById('active-uploads').innerHTML = ''; }
+function clearActiveRows() {
+  document.getElementById('active-uploads').innerHTML = '';
+  uploadRows.clear();
+}
 
 // ------------------------------------------------------------- download ---
 let releaseData = [];
@@ -535,29 +558,34 @@ function startDownload() {
   const assets = rel.assets.filter(a => dlSelection.has(a.id));
   if (!assets.length) { showToast('Select at least one asset.', 'error'); return; }
   document.getElementById('dl-status').textContent = 'Starting…';
-  document.getElementById('dl-active').innerHTML = '';
+  clearDlRows();
   window.wx.postMessage("START_DOWNLOAD:" + JSON.stringify(Object.assign({}, f, {
     tag: rel.tag, workers: parseInt(document.getElementById('dl-workers').value) || 8, assets
   })));
 }
-function dlRow(id, name, pct, speed, eta) {
-  let row = document.getElementById('dl-row-' + id);
-  if (!row) {
-    row = document.createElement('div');
-    row.id = 'dl-row-' + id;
-    row.className = 'upload-row';
-    document.getElementById('dl-active').appendChild(row);
-  }
-  row.innerHTML = `
-    <div class="upload-top">
-      <span class="upload-name">${escapeHtml(name)}</span>
-      <span class="upload-meta">${speed} | ETA: ${eta}</span>
-    </div>
-    <div class="upload-track"><div class="upload-fill" style="width:${pct}%"></div></div>`;
+const dlRows = new Map();
+function dlRow(id, name, pct, speed, eta) { paintRow(dlRows, id, name, pct, speed, eta); }
+function dlRemove(id) {
+  const node = dlRows.get(id);
+  if (node) { node.row.remove(); dlRows.delete(id); }
 }
-function dlRemove(id) { const row = document.getElementById('dl-row-' + id); if (row) row.remove(); }
+function clearDlRows() { document.getElementById('dl-active').innerHTML = ''; dlRows.clear(); }
 
+let pendingEvents = [];
+let rafScheduled = false;
 function handleEvent(d) {
+  if (d.kind === 'batch') { for (const e of d.events) pendingEvents.push(e); }
+  else pendingEvents.push(d);
+  if (rafScheduled) return;
+  rafScheduled = true;
+  requestAnimationFrame(() => {
+    rafScheduled = false;
+    const queueEvents = pendingEvents;
+    pendingEvents = [];
+    for (const e of queueEvents) applyEvent(e);
+  });
+}
+function applyEvent(d) {
   switch (d.kind) {
     case 'log':
       appendLog('upload-log', d.msg, d.cls);
@@ -592,7 +620,7 @@ function handleEvent(d) {
       document.getElementById('st-eta').textContent = d.eta;
       break;
     case 'overall':
-      document.getElementById('overall-bar').style.width = d.pct + '%';
+      document.getElementById('overall-bar').style.transform = `scaleX(${d.pct / 100})`;
       break;
     case 'done':
       showToast(d.msg, d.failed ? 'error' : 'success');
@@ -623,13 +651,13 @@ function handleEvent(d) {
       document.getElementById('dl-done').textContent = d.done + ' / ' + d.total;
       break;
     case 'dloverall':
-      document.getElementById('dl-bar').style.width = d.pct + '%';
+      document.getElementById('dl-bar').style.transform = `scaleX(${d.pct / 100})`;
       break;
     case 'dldone':
       showToast(d.msg, d.failed ? 'error' : 'success');
       document.getElementById('dl-status').textContent = d.msg;
       document.getElementById('dl-speed').textContent = '0.0 MB/s';
-      document.getElementById('dl-active').innerHTML = '';
+      clearDlRows();
       break;
     case 'error':
       showToast(d.msg, 'error');
