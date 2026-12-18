@@ -27,9 +27,6 @@
 #include <vector>
 
 
-using ssize_t = long long;
-using pid_t = int;
-
 namespace win {
 
 // ------------------------------------------------------------------ sockets ---
@@ -233,15 +230,5 @@ inline std::string self_path() {
 }
 
 }  // namespace win
-
-// The Linux sources call these directly; map them onto the shims above.
-#define read win::fd_read
-#define write win::fd_write
-#define close win::fd_close
-#define socket win::fd_socket
-#define accept win::fd_accept
-#define listen win::fd_listen
-#define signal win::set_signal
-#define kill(process, which) win::terminate(process)
 
 #endif  // _WIN32
