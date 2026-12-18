@@ -57,7 +57,30 @@ constexpr int kMaxWorkers = 16;
 std::mutex g_sinkMutex;
 std::function<void(const json&)> g_sink;
 
+void LogEvent(const json& payload) {
+  static std::mutex logMutex;
+  std::lock_guard<std::mutex> lock(logMutex);
+  const char* xdg = std::getenv("XDG_CACHE_HOME");
+  std::string dir = (xdg && *xdg) ? xdg : HomeDir() + "/.cache";
+  dir += std::string("/") + kAppDirName;
+  ::mkdir(dir.c_str(), 0700);
+  const std::string path = dir + "/app.log";
+  struct stat st;
+  std::ofstream out(path, (::stat(path.c_str(), &st) == 0 && st.st_size > 512 * 1024)
+                              ? std::ios::trunc
+                              : std::ios::app);
+  if (!out) return;
+  out << payload.dump() << "\n";
+}
+
+// Progress ticks are far too frequent to keep; everything else is worth a line.
+bool WorthLogging(const std::string& kind) {
+  return kind == "log" || kind == "error" || kind == "done" || kind == "dldone" ||
+         kind == "dlfile" || kind == "file_complete" || kind == "auth";
+}
+
 void Emit(const json& payload) {
+  if (WorthLogging(payload.value("kind", std::string()))) LogEvent(payload);
   std::function<void(const json&)> sink;
   {
     std::lock_guard<std::mutex> lock(g_sinkMutex);
@@ -826,7 +849,8 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
       meta = FetchRelease(repo, tag, req_.token, nullptr);
     }
     if (meta.is_discarded() || !meta.is_object() || !meta.contains("assets")) {
-      PostError("Could not resolve release " + (tag.empty() ? repo : tag) + ".");
+      PostError("Could not resolve release " + repo + " @" + (tag.empty() ? "latest" : tag) +
+                ". Check the repository, the tag, and that the token can read it.");
       done_ = true;
       Emit({{"kind", "dldone"}, {"msg", "Download failed"}, {"failed", true}});
       return;
@@ -838,7 +862,14 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
 
     std::string dest = req_.dest;
     if (dest.empty()) dest = HomeDir() + "/Nedlastinger";
-    ::mkdir(dest.c_str(), 0755);
+    MakeDirs(dest);
+    struct stat destStat;
+    if (::stat(dest.c_str(), &destStat) != 0 || !S_ISDIR(destStat.st_mode)) {
+      PostError("Destination folder does not exist: " + dest);
+      done_ = true;
+      Emit({{"kind", "dldone"}, {"msg", "Download failed"}, {"failed", true}});
+      return;
+    }
 
     std::deque<DXfer*> queue;
     for (const auto& item : req_.items) {
@@ -1131,6 +1162,15 @@ void LoadReleasesAsync(Config cfg) {
 }
 
 // ------------------------------------------------------------ asset lists ---
+
+void MakeDirs(const std::string& path) {
+  std::string cur;
+  for (char c : path) {
+    cur += c;
+    if (c == '/' && cur.size() > 1) ::mkdir(cur.c_str(), 0755);
+  }
+  ::mkdir(path.c_str(), 0755);
+}
 
 void LoadAssetsAsync(Config cfg) {
   std::thread([cfg]() {

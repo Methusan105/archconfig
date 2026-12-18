@@ -1,6 +1,6 @@
 pkgname=github-release-download-uploader
 pkgver=1.3.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Download and upload GitHub release assets from one window"
 arch=('x86_64')
 url="https://github.com/Methusan105/archconfig"
