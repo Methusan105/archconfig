@@ -79,7 +79,7 @@ try {
 
 Add-Type -AssemblyName System.Net.Http
 
-$script:Version = "5.23.32"
+$script:Version = "5.23.33"
 $script:MaxPartRetries = 8
 $script:ChunkSize = 512KB
 $script:SampleBytes = 8MB
@@ -1764,7 +1764,7 @@ function Invoke-PackGame {
                 if ($Payload) {
                     $filename = "update{0}.{1:D3}" -f $safeVersion, ($partIndex + 1)
                 } else {
-                    $filename = "game_data.tar.{0:D4}" -f $partIndex
+                    $filename = "game_data.tar.{0:D3}" -f $partIndex
                 }
                 $partPath = Join-Path $outPath $filename
                 $currentPartStream = [System.IO.File]::Open($partPath, [System.IO.FileMode]::Create)
