@@ -2,3 +2,5 @@ github-release-uploader
 ui_html.h
 pkg/
 src/
+*.pkg.tar.zst
+*.pkg.tar.xz
