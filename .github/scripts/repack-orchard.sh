@@ -45,6 +45,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/db" "$work/cache" "$work/roots" "$work/bundle/lib" "$work/pkg" "$out"
 
+# The package is built from inside the unpacked tree, so the output directory
+# has to be absolute before that cd.
+out=$(cd "$out" && pwd)
+
 echo "== unpacking $(basename "$pkg")"
 bsdtar -xf "$pkg" -C "$work/pkg"
 
