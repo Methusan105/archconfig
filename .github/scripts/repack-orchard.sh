@@ -314,27 +314,39 @@ echo "== repacking as $name-$version"
 
 # --------------------------------------------------------------------- verify
 
-echo "== checking that the payload finds everything"
+# The build container does not install the desktop stack, so ldd cannot resolve
+# the libraries this package deliberately leaves to the system. What has to hold
+# is that nothing *except* those is missing, and that Qt comes from the bundle.
+echo "== checking that the payload finds everything it carries"
 missing=0
 while IFS= read -r elf; do
     [ -n "$elf" ] || continue
-    absent=$(LD_LIBRARY_PATH="$work/pkg/opt/orchard/lib:$work/pkg/opt/orchard" \
-        ldd "$elf" 2>/dev/null | grep 'not found' || true)
-    if [ -n "$absent" ]; then
-        echo "  $elf"
-        printf '%s\n' "$absent" | sed 's/^/    /'
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        so=${line%% =>*}
+        so=$(printf '%s' "$so" | tr -d '[:space:]')
+        so=${so#*:}
+        if is_system_lib "$so"; then
+            continue
+        fi
+        echo "   $elf needs $so, which the package does not carry"
         missing=$((missing + 1))
-    fi
+    done < <(LD_LIBRARY_PATH="$work/pkg/opt/orchard/lib:$work/pkg/opt/orchard" \
+        ldd "$elf" 2>/dev/null | grep 'not found' || true)
 done < <(find "$work/pkg/opt/orchard" -maxdepth 1 -type f \( -name '*.so' -o -perm -u+x \))
 
 qt_from=$(LD_LIBRARY_PATH="$work/pkg/opt/orchard/lib:$work/pkg/opt/orchard" \
-    ldd "$work/pkg/opt/orchard/orchard" | awk '/libQt6Core/ {print $3}' || true)
+    ldd "$work/pkg/opt/orchard/orchard" | awk '/libQt6Core\.so/ {print $3}' || true)
 echo "== libQt6Core resolves to: ${qt_from:-unknown}"
 echo "== dependencies: ${system_deps[*]}"
 echo "== wrote $target ($(du -h "$target" | cut -f1))"
 
 if [ "$missing" -gt 0 ]; then
-    echo "error: $missing binary(ies) still miss libraries the package does not carry" >&2
+    echo "error: $missing librar(ies) the package is meant to carry are missing" >&2
     exit 1
 fi
+case $qt_from in
+    "$work/pkg/opt/orchard/lib/"*) ;;
+    *) echo "error: Qt does not resolve out of the bundled stack" >&2; exit 1 ;;
+esac
 echo "== done"
