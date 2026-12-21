@@ -1,0 +1,207 @@
+name: Prune the mr release
+
+# Keeps one package file per package name on the 'mr' release and deletes the
+# rest. What is kept is exactly the file methurepos.db records, so the repository
+# keeps serving the same version it served before: the only thing that changes is
+# that older builds stop taking up space.
+#
+# Nothing else on the release is touched - the database, its files database and
+# the Windows copy of the installer page are not package files.
+#
+# The safety rails are deliberate, because a bad parse here deletes real
+# artifacts: a file the database points at is never deleted, a name always keeps
+# its newest file, the run aborts if it would delete more than half of the
+# package files, and every recorded file is checked to still be there afterwards.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only print what would be deleted'
+        required: false
+        type: boolean
+        default: true
+  schedule:
+    # Sunday 04:41 UTC, after the nightly AUR run has had the week to add files.
+    - cron: '41 4 * * 0'
+
+permissions:
+  contents: write
+
+# Shares the publisher lock with the workflows that write the same release.
+concurrency:
+  group: methurepo-publish
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed github-cli pacman-contrib python
+
+      - name: Work out what to keep and what to delete
+        id: plan
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          install -d /tmp/prune
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.db.tar.gz' --dir /tmp/prune --clobber
+          gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | "\(.name)\t\(.size)"' > /tmp/prune/assets.tsv
+
+          python3 - /tmp/prune/methurepos.db.tar.gz /tmp/prune/assets.tsv \
+            /tmp/prune/delete.txt /tmp/prune/summary.md <<'PY'
+          import collections
+          import subprocess
+          import sys
+          import tarfile
+
+          db_path, assets_path, delete_path, summary_path = sys.argv[1:5]
+
+          # What the repository actually serves: one file per package name.
+          recorded = {}
+          with tarfile.open(db_path, "r:gz") as db:
+              for member in db.getmembers():
+                  if not member.name.endswith("/desc"):
+                      continue
+                  lines = [l for l in db.extractfile(member).read().decode().splitlines() if l]
+                  fields, key = {}, None
+                  for line in lines:
+                      if line.startswith("%") and line.endswith("%"):
+                          key = line.strip("%")
+                      elif key and line != "":
+                          fields.setdefault(key, line)
+                  if "NAME" in fields and "FILENAME" in fields:
+                      recorded[fields["NAME"]] = fields["FILENAME"]
+
+          def parse(filename):
+              # "$pkgname-$pkgver-$pkgrel-$arch.pkg.tar.zst", and a pkgver may
+              # not contain a dash.
+              base = filename[: -len(".pkg.tar.zst")]
+              base = base.rsplit("-", 1)[0]      # arch
+              base = base.rsplit("-", 1)[0]      # pkgrel
+              return base.rsplit("-", 1)[0], base.rsplit("-", 1)[1]
+
+          def newer(a, b):
+              out = subprocess.run(["vercmp", a, b], capture_output=True, text=True).stdout.strip()
+              return out == "1"
+
+          groups = collections.defaultdict(list)
+          sizes = {}
+          package_files = 0
+          for line in open(assets_path):
+              name, size = line.rstrip("\n").split("\t")
+              if not name.endswith(".pkg.tar.zst"):
+                  continue
+              package_files += 1
+              sizes[name] = int(size)
+              pkg, version = parse(name)
+              groups[pkg].append((version, name))
+
+          delete = []
+          table = ["| package | kept | deleted |", "| --- | --- | --- |"]
+          for pkg, files in sorted(groups.items()):
+              wanted = recorded.get(pkg)
+              if wanted and wanted in [f[1] for f in files]:
+                  keep = wanted
+              else:
+                  # No entry, or the entry points at a file that is gone: the
+                  # newest build is the one to hold on to.
+                  keep = files[0][1]
+                  for version, name in files[1:]:
+                      if newer(version, parse(keep)[1]):
+                          keep = name
+
+              gone = sorted(name for _, name in files if name != keep)
+              delete += gone
+              if gone:
+                  table.append(f"| {pkg} | {keep} | {', '.join(gone)} |")
+
+          # A parse that goes wrong must not wipe the release: half of the package
+          # files going away in one run means the grouping is broken, not the
+          # release.
+          if package_files and len(delete) > package_files // 2:
+              print(f"error: refusing to delete {len(delete)} of {package_files} package files", file=sys.stderr)
+              sys.exit(1)
+
+          open(delete_path, "w").write("\n".join(delete) + ("\n" if delete else ""))
+          open(summary_path, "w").write("\n".join(table) + "\n")
+          freed = sum(sizes[n] for n in delete)
+          print(f"package files: {package_files}, to delete: {len(delete)}, freed: {freed / 1048576:.1f} MB")
+          PY
+
+          echo "delete=$(wc -l < /tmp/prune/delete.txt)" >> "$GITHUB_OUTPUT"
+
+          {
+            echo '### Prune plan'
+            echo
+            cat /tmp/prune/summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete the superseded files
+        if: steps.plan.outputs.delete != '0'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry run: these would be deleted"
+            sed 's/^/  - /' /tmp/prune/delete.txt
+            exit 0
+          fi
+
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            echo "deleting $asset"
+            gh release delete-asset mr "$asset" --repo "$GITHUB_REPOSITORY" -y
+          done < /tmp/prune/delete.txt
+
+      - name: Check the release still matches the database
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry run: nothing was deleted, nothing to check"
+            exit 0
+          fi
+
+          gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' > /tmp/prune/after.txt
+
+          python3 - /tmp/prune/methurepos.db.tar.gz /tmp/prune/after.txt <<'PY'
+          import sys
+          import tarfile
+
+          db_path, assets_path = sys.argv[1], sys.argv[2]
+          present = set(open(assets_path).read().split())
+          missing = []
+          with tarfile.open(db_path, "r:gz") as db:
+              for member in db.getmembers():
+                  if not member.name.endswith("/desc"):
+                      continue
+                  lines = [l for l in db.extractfile(member).read().decode().splitlines() if l]
+                  fields, key = {}, None
+                  for line in lines:
+                      if line.startswith("%") and line.endswith("%"):
+                          key = line.strip("%")
+                      elif key and line != "":
+                          fields.setdefault(key, line)
+                  if fields.get("FILENAME") and fields["FILENAME"] not in present:
+                      missing.append((fields.get("NAME"), fields["FILENAME"]))
+          if missing:
+              for name, filename in missing:
+                  print(f"error: {name} points at {filename}, which is not on the release", file=sys.stderr)
+              sys.exit(1)
+          print("every package the database records is still on the release")
+          PY
