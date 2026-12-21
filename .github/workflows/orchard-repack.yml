@@ -1,0 +1,194 @@
+name: Repack orchard-git for a pinned snapshot
+
+# A system pinned to the Arch Linux Archive has whatever the official
+# repositories held on one date, so an Orchard build from today can ask for a
+# Qt, an ffmpeg or an OpenSSL that the snapshot never carried.
+#
+# This repacks the build that is already on the 'mr' release instead of
+# rebuilding it: the Qt stack, the media libraries Qt Multimedia loads, ICU and
+# OpenSSL are taken from one archive snapshot and travel inside the package,
+# while glibc, glib/GTK/WebKit, X11 and the drivers stay dependencies, because
+# those have to agree with the running system.
+#
+# Dispatch it with 'publish' to replace the package on 'mr' and fold the new
+# version into methurepos.db. Without it you just get the package as a workflow
+# artifact to try first.
+
+on:
+  workflow_dispatch:
+    inputs:
+      asset:
+        description: 'Package on the mr release to repack (empty = newest orchard-git)'
+        required: false
+        type: string
+      snapshot:
+        description: 'Archive snapshot for the bundled stack, YYYY/MM/DD (empty = the pin in user_configuration_offline.json)'
+        required: false
+        type: string
+      publish:
+        description: 'Attach the repacked package to the mr release and update methurepos.db'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# Shares the publisher lock with the workflows that write the same database.
+concurrency:
+  group: methurepo-publish
+  cancel-in-progress: false
+
+jobs:
+  repack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      image: archlinux:base-devel
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_ASSET: ${{ inputs.asset }}
+      INPUT_SNAPSHOT: ${{ inputs.snapshot }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: >-
+          pacman -Syu --noconfirm --needed git github-cli pacman-contrib
+          binutils zstd python fakeroot jq
+
+      - name: Work out what to repack and from which snapshot
+        id: inputs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          asset=$INPUT_ASSET
+          if [ -z "$asset" ]; then
+            asset=$(gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '[.assets[] | select(.name | test("^orchard-git-.*\\.pkg\\.tar\\.zst$"))]
+                    | sort_by(.createdAt) | last | .name')
+          fi
+          if [ -z "$asset" ] || [ "$asset" = "null" ]; then
+            echo "::error::no orchard-git package found on the 'mr' release"
+            exit 1
+          fi
+
+          snapshot=$INPUT_SNAPSHOT
+          if [ -z "$snapshot" ]; then
+            # The pin the installer configs use is the single source of truth for
+            # which snapshot a fresh system will come from.
+            snapshot=$(jq -r '.mirror_config.custom_servers[0].url // empty' user_configuration_offline.json \
+              | sed -n 's|.*/repos/\([0-9]\{4\}/[0-9]\{2\}/[0-9]\{2\}\).*|\1|p')
+          fi
+          if ! printf '%s' "$snapshot" | grep -Eq '^[0-9]{4}/[0-9]{2}/[0-9]{2}$'; then
+            echo "::error::could not work out a snapshot date (got '$snapshot')"
+            exit 1
+          fi
+
+          echo "package:  $asset"
+          echo "snapshot: $snapshot"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          echo "snapshot=$snapshot" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          install -d in
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern "${{ steps.inputs.outputs.asset }}" --dir in --clobber
+          ls -lh in
+
+      - name: Repack it
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash .github/scripts/repack-orchard.sh "in/${{ steps.inputs.outputs.asset }}" \
+            --snapshot "${{ steps.inputs.outputs.snapshot }}" --out out
+          ls -lh out
+
+      - name: Show what the package now says
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          pkg=$(find out -name '*.pkg.tar.zst' -print -quit)
+          {
+            echo '### Repacked package'
+            echo
+            echo '```'
+            pacman -Qip "$pkg" | sed -n '1,8p'
+            echo '```'
+            echo
+            echo "Bundled libraries: $(tar -tf "$pkg" | grep -c '^opt/orchard/lib/')"
+            echo "Qt plugins: $(tar -tf "$pkg" | grep -c '^opt/orchard/qt6/plugins/')"
+            echo "QML modules: $(tar -tf "$pkg" | grep -c '^opt/orchard/qt6/qml/')"
+          } >> "$GITHUB_STEP_SUMMARY"
+          pacman -Qip "$pkg" | sed -n '1,12p'
+
+      - name: Keep the package as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orchard-repacked
+          path: out/*.pkg.tar.zst
+          retention-days: 14
+
+      - name: Publish it and refresh the database
+        if: inputs.publish
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          pkg=$(find out -name '*.pkg.tar.zst' -print -quit)
+          name=$(basename "$pkg")
+
+          work=$(mktemp -d)
+          install -d "$work/db"
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.db*' --dir "$work/db" --clobber
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.files*' --dir "$work/db" --clobber || true
+
+          before=$(tar -tzf "$work/db/methurepos.db.tar.gz" | grep -c '/desc$')
+          repo-add -q -p "$work/db/methurepos.db.tar.gz" "$pkg"
+          after=$(tar -tzf "$work/db/methurepos.db.tar.gz" | grep -c '/desc$')
+          if [ "$after" -lt "$before" ]; then
+            echo "::error::the database lost entries ($before -> $after)"
+            exit 1
+          fi
+
+          # repo-add leaves methurepos.db as a symlink to the tarball, and cp
+          # refuses to write a file onto its own symlink.
+          rm -f "$work/db/methurepos.db" "$work/db/methurepos.files"
+          cp -f "$work/db/methurepos.db.tar.gz" "$work/db/methurepos.db"
+          assets=("$work/db/methurepos.db" "$work/db/methurepos.db.tar.gz")
+          if [ -f "$work/db/methurepos.files.tar.gz" ]; then
+            cp -f "$work/db/methurepos.files.tar.gz" "$work/db/methurepos.files"
+            assets+=("$work/db/methurepos.files" "$work/db/methurepos.files.tar.gz")
+          fi
+
+          gh release upload mr "$pkg" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+          # The database has to point at the file that was just uploaded.
+          recorded=$(tar -tzf "$work/db/methurepos.db.tar.gz" \
+            | while IFS= read -r desc; do
+                tar -xOzf "$work/db/methurepos.db.tar.gz" "$desc" \
+                  | grep -qx 'orchard-git' && echo "$desc"
+              done | head -1)
+          filename=$(tar -xOzf "$work/db/methurepos.db.tar.gz" "$recorded" \
+            | sed -n '/%FILENAME%/{n;p}')
+          sha=$(tar -xOzf "$work/db/methurepos.db.tar.gz" "$recorded" \
+            | sed -n '/%SHA256SUM%/{n;p}')
+          actual=$(sha256sum "$pkg" | cut -d' ' -f1)
+
+          gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' | grep -qx "$filename" \
+              || { echo "::error::$filename is not on the release"; exit 1; }
+          [ "$sha" = "$actual" ] \
+              || { echo "::error::the database records $sha, the file is $actual"; exit 1; }
+
+          echo "published $name; orchard-git now points at $filename ($after entries)"
