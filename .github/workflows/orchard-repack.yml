@@ -66,14 +66,17 @@ jobs:
         run: |
           set -Eeuo pipefail
 
+          # Only an upstream build is an input: a repack carries pkgrel 1.1 and
+          # would try to bundle its own bundle. Anything with a dotted pkgrel is
+          # something this workflow already produced.
           asset=$INPUT_ASSET
           if [ -z "$asset" ]; then
             asset=$(gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '[.assets[] | select(.name | test("^orchard-git-.*\\.pkg\\.tar\\.zst$"))]
+              --jq '[.assets[] | select(.name | test("^orchard-git-.*-[0-9]+-x86_64\\.pkg\\.tar\\.zst$"))]
                     | sort_by(.createdAt) | last | .name')
           fi
           if [ -z "$asset" ] || [ "$asset" = "null" ]; then
-            echo "::error::no orchard-git package found on the 'mr' release"
+            echo "::error::no upstream orchard-git build on the 'mr' release (pass 'asset' to name one)"
             exit 1
           fi
 
