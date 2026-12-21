@@ -173,22 +173,43 @@ jobs:
           gh release upload mr "$pkg" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
-          # The database has to point at the file that was just uploaded.
-          recorded=$(tar -tzf "$work/db/methurepos.db.tar.gz" \
-            | while IFS= read -r desc; do
-                tar -xOzf "$work/db/methurepos.db.tar.gz" "$desc" \
-                  | grep -qx 'orchard-git' && echo "$desc"
-              done | head -1)
-          filename=$(tar -xOzf "$work/db/methurepos.db.tar.gz" "$recorded" \
-            | sed -n '/%FILENAME%/{n;p}')
-          sha=$(tar -xOzf "$work/db/methurepos.db.tar.gz" "$recorded" \
-            | sed -n '/%SHA256SUM%/{n;p}')
+          # The database has to point at the file that was just uploaded. Read
+          # the entry out of it in one process: grep -q closes the pipe early and
+          # under pipefail that kills the tar feeding it.
+          python3 - "$work/db/methurepos.db.tar.gz" orchard-git > "$work/entry.txt" <<'PYENTRY'
+          import sys, tarfile
+
+          db, wanted = sys.argv[1], sys.argv[2]
+          with tarfile.open(db, "r:gz") as t:
+              for member in t.getmembers():
+                  if not member.name.endswith("/desc"):
+                      continue
+                  lines = [l for l in t.extractfile(member).read().decode().splitlines() if l]
+                  fields = {}
+                  key = None
+                  for line in lines:
+                      if line.startswith("%") and line.endswith("%"):
+                          key = line.strip("%")
+                      elif key:
+                          fields.setdefault(key, line)
+                  if fields.get("NAME") == wanted:
+                      print(fields.get("VERSION", ""))
+                      print(fields.get("FILENAME", ""))
+                      print(fields.get("SHA256SUM", ""))
+                      break
+          PYENTRY
+
+          mapfile -t entry < "$work/entry.txt"
+          version=${entry[0]:-} filename=${entry[1]:-} sha=${entry[2]:-}
           actual=$(sha256sum "$pkg" | cut -d' ' -f1)
 
           gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' | grep -qx "$filename" \
-              || { echo "::error::$filename is not on the release"; exit 1; }
+            --jq '.assets[].name' > "$work/assets.txt"
+          grep -qx "$name" "$work/assets.txt" \
+              || { echo "::error::$name is not on the release"; exit 1; }
+          [ "$filename" = "$name" ] \
+              || { echo "::error::the database points at '$filename', not $name"; exit 1; }
           [ "$sha" = "$actual" ] \
               || { echo "::error::the database records $sha, the file is $actual"; exit 1; }
 
-          echo "published $name; orchard-git now points at $filename ($after entries)"
+          echo "published $name as orchard-git $version ($after entries); sha256 $sha"
