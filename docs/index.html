@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stream Game Installer — pick and run</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0f1115;--panel:#171a21;--panel2:#1e222b;--line:#262b36;--text:#e7ecf3;--dim:#93a0b4;--accent:#4cc2ff;--ok:#48d597;--bad:#ff6b6b}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;align-items:center;gap:12px;padding:18px 22px;border-bottom:1px solid var(--line)}
+header h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.01em}
+header .sub{color:var(--dim);font-size:13px}
+main{display:grid;grid-template-columns:1fr 400px;gap:18px;padding:18px 22px;max-width:1280px;margin:0 auto}
+@media (max-width:900px){main{grid-template-columns:1fr}}
+.games{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;cursor:pointer}
+.card:hover{border-color:var(--accent)}
+.card.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.card h3{margin:0 0 6px;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .meta{color:var(--dim);font-size:12.5px;display:flex;gap:10px;flex-wrap:wrap}
+.tag{background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:11.5px;color:var(--dim)}
+aside{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;height:fit-content;position:sticky;top:18px}
+aside h2{font-size:14px;margin:0 0 14px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+label{display:block;font-size:12.5px;color:var(--dim);margin:12px 0 5px}
+input[type=text],select{width:100%;padding:9px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--text);font:inherit;font-size:13.5px}
+button{font:inherit;font-size:13.5px;padding:9px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--text);cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#04121c;font-weight:600}
+.row{display:flex;gap:8px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.hint{color:var(--dim);font-size:12.5px;margin-top:8px}
+.hint.bad{color:var(--bad)}
+.hint.ok{color:var(--ok)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Stream Game Installer</h1>
+  <span class="sub" id="repo">games-and-programs</span>
+  <span style="flex:1"></span>
+  <button id="refresh">Refresh</button>
+</header>
+<main>
+  <section>
+    <div class="row" style="margin-bottom:12px">
+      <input type="text" id="search" placeholder="Search releases…" autocomplete="off">
+      <span class="hint" id="count" style="align-self:center"></span>
+    </div>
+    <div class="games" id="games"><div class="hint">Loading releases…</div></div>
+  </section>
+  <aside>
+    <h2>Install</h2>
+    <div class="mono" id="picked" style="font-size:13px">No release selected</div>
+
+    <label>Where it goes</label>
+    <input type="text" id="dir" placeholder="D:\Games\Some Game  or  /home/you/Games/Some Game" autocomplete="off">
+
+    <label>This machine</label>
+    <select id="os">
+      <option value="auto">Detect from the browser</option>
+      <option value="windows">Windows</option>
+      <option value="linux">Linux</option>
+    </select>
+
+    <label>Connections per part</label>
+    <select id="connections">
+      <option value="1">1 — default, lowest memory</option>
+      <option value="2">2 — flattens slow patches</option>
+      <option value="4">4 — fastest measured on some links</option>
+    </select>
+
+    <label>If it is already installed</label>
+    <select id="mode">
+      <option value="update">Verify and apply only what is missing</option>
+      <option value="force">Download the base again</option>
+    </select>
+
+    <div style="margin-top:16px" class="row">
+      <button class="primary" id="make" style="flex:1" disabled>Give me the command</button>
+      <button id="copy" disabled>Copy</button>
+    </div>
+
+    <div class="hint" id="state" style="display:none"></div>
+    <pre id="command" style="display:none"></pre>
+    <div class="hint" id="explain" style="display:none"></div>
+  </aside>
+</main>
+<script>
+const REPO = "Methusan105/Games-and-Programs";
+const EXE_URL = "https://github.com/Methusan105/Games-and-Programs/releases/download/siw/GameInstaller.exe";
+const PS1_URL = "https://github.com/Methusan105/Games-and-Programs/releases/download/siw/GameInstaller.ps1";
+let PKG_URL = "https://github.com/Methusan105/archconfig/releases/download/mr";
+
+let games = [], selected = null;
+const $ = (id) => document.getElementById(id);
+const fmt = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : (b / 1e6).toFixed(1) + " MB";
+const shellQuote = (s) => "'" + s.replace(/'/g, "'\\''") + "'";
+const psQuote = (s) => "'" + s.replace(/'/g, "''") + "'";
+
+function detectOs() {
+  const chosen = $("os").value;
+  if (chosen !== "auto") return chosen;
+  return navigator.userAgent.includes("Win") ? "windows" : "linux";
+}
+
+async function loadPackageUrl() {
+  const mr = await fetch("https://api.github.com/repos/Methusan105/archconfig/releases/tags/mr", {
+    headers: { Accept: "application/vnd.github+json" },
+  }).then(r => r.json()).catch(() => null);
+  const asset = (mr && mr.assets || []).find(a => (a.name || "").endsWith(".pkg.tar.zst"));
+  if (asset) PKG_URL = asset.browser_download_url;
+}
+
+async function load() {
+  $("games").innerHTML = '<div class="hint">Loading releases…</div>';
+  loadPackageUrl();
+  const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=100`, {
+    headers: { Accept: "application/vnd.github+json" },
+  }).then(r => r.json()).catch(() => null);
+  if (!Array.isArray(res)) {
+    $("games").innerHTML = '<div class="hint bad">Could not read the release list (rate limit?). Reload in a minute.</div>';
+    return;
+  }
+  games = res.map(release => {
+    let installable = false, size = 0, parts = 0;
+    for (const asset of release.assets || []) {
+      size += asset.size || 0;
+      if (asset.name === "game_installer.json") installable = true;
+      if ((asset.name || "").startsWith("game_data.tar.")) parts++;
+    }
+    return {
+      tag: release.tag_name,
+      name: release.name || release.tag_name,
+      size, parts, installable,
+      manifest: `https://github.com/${REPO}/releases/download/${release.tag_name}/game_installer.json`,
+    };
+  }).filter(g => g.installable);
+  render("");
+}
+
+function render(query) {
+  const q = (query || "").toLowerCase();
+  const shown = games.filter(g => !q || g.name.toLowerCase().includes(q) || g.tag.toLowerCase().includes(q));
+  $("count").textContent = `${shown.length} of ${games.length} games`;
+  $("games").innerHTML = shown.length ? shown.map(g => `
+    <div class="card" data-tag="${g.tag}">
+      <h3 title="${g.name}">${g.name}</h3>
+      <div class="meta"><span class="tag">${g.tag}</span><span>${fmt(g.size)}</span><span>${g.parts} parts</span></div>
+    </div>`).join("") : '<div class="hint">Nothing matches that search.</div>';
+  document.querySelectorAll(".card").forEach(card => {
+    card.onclick = () => {
+      selected = games.find(g => g.tag === card.dataset.tag);
+      document.querySelectorAll(".card").forEach(c => c.classList.toggle("sel", c === card));
+      $("picked").textContent = selected.name;
+      $("make").disabled = false;
+      if (!$("dir").value.trim()) {
+        const home = detectOs() === "windows" ? "D:\\Games\\" : "/home/you/Games/";
+        $("dir").value = home + selected.name.replace(/[\\/:*?"<>|]/g, "");
+      }
+    };
+  });
+  $("make").disabled = !selected || !$("dir").value.trim();
+}
+
+function buildCommand() {
+  const dir = $("dir").value.trim();
+  const connections = $("connections").value;
+  const force = $("mode").value === "force";
+  const extra = (connections !== "1" ? ` --connections ${connections}` : "") + (force ? " --force" : "");
+  const os = detectOs();
+  const manifest = selected.manifest;
+
+  if (os === "windows") {
+    return `powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=Join-Path $env:TEMP 'GameInstaller.exe'; ` +
+      `if (!(Test-Path $p)) { Invoke-WebRequest -UseBasicParsing -Uri '${EXE_URL}' -OutFile $p }; ` +
+      `& $p --install '${manifest}' '${dir}'"`;
+  }
+  return `tmp=$(mktemp -d) && ` +
+    `(command -v pacman >/dev/null && sudo pacman -S --needed --noconfirm stream-game-installer >/dev/null 2>&1 || true) && ` +
+    `if command -v stream_install >/dev/null; then stream_install${extra} '${manifest}' '${dir}'; ` +
+    `else cd "$tmp" && curl -fsSL '${PKG_URL}' -o pkg.tar.zst && tar -xf pkg.tar.zst && ` +
+    `./usr/bin/stream_install${extra} '${manifest}' '${dir}'; fi`;
+}
+
+$("search").oninput = (e) => render(e.target.value);
+$("refresh").onclick = load;
+$("make").onclick = () => {
+  if (!selected) return;
+  const command = buildCommand();
+  $("command").textContent = command;
+  $("command").style.display = "block";
+  $("copy").disabled = false;
+  $("copy").textContent = "Copy";
+  $("state").style.display = "none";
+  $("explain").style.display = "block";
+  $("explain").textContent = detectOs() === "windows"
+    ? "Paste it into PowerShell. It fetches GameInstaller.exe once, then streams the parts into the folder you chose; progress prints in that window."
+    : "Paste it into a terminal. It uses your stream_install if it is installed, otherwise unpacks the package into a temp folder and runs from there.";
+};
+$("copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("command").textContent);
+    $("copy").textContent = "Copied";
+    $("state").className = "hint ok";
+  } catch {
+    $("state").className = "hint bad";
+  }
+  $("state").style.display = "block";
+  $("state").textContent = "Select the text above if the clipboard refused.";
+};
+$("os").onchange = () => render($("search").value);
+$("dir").oninput = () => { $("make").disabled = !selected || !$("dir").value.trim(); };
+load();
+</script>
+</body>
+</html>
