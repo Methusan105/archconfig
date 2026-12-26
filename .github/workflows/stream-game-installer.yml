@@ -1,18 +1,17 @@
 name: Stream Game Installer
 
-# Builds the installer package on the runner, exercises it against a local
-# server (including a connection that dies mid-part), and publishes the package
-# plus the refreshed methurepos database to the 'mr' release.
-#
-# The Windows copy of the page lives in GameInstaller.ps1 inside this repo, so
-# it ships here too. The Games-and-Programs 'siw' release needs a token for that
-# repository and is uploaded separately.
+# Builds the installer package from the stream-game-installer sources, exercises
+# it against a local server (including a connection that dies mid-part), and
+# publishes the package plus the refreshed methurepos database to the 'mr'
+# release here, next to the rest of the repo. The Windows exe is built and
+# published by the stream-game-installer repository itself.
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * *'
   push:
     paths:
-      - 'stream-game-installer/**'
       - '.github/workflows/stream-game-installer.yml'
 
 permissions:
@@ -26,39 +25,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows:
-    runs-on: ubuntu-latest
-    container:
-      image: archlinux:base-devel
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Cross toolchain
-        run: pacman -Syu --noconfirm --needed mingw-w64-gcc nlohmann-json
-
-      - name: Build GameInstaller.exe
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          cd stream-game-installer
-          # only the header-only json library is taken from the host, never its libc
-          mkdir -p third_party && cp -r /usr/include/nlohmann third_party/
-          x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra \
-            -static -static-libgcc -static-libstdc++ -Ithird_party \
-            win_client.cpp -o GameInstaller.exe \
-            -lwinhttp -lws2_32 -lshell32 -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -luser32
-          x86_64-w64-mingw32-strip GameInstaller.exe
-          file GameInstaller.exe
-          ls -l GameInstaller.exe
-
-      - name: Upload the exe
-        uses: actions/upload-artifact@v4
-        with:
-          name: GameInstaller-windows
-          path: stream-game-installer/GameInstaller.exe
-          if-no-files-found: error
-
   build:
     runs-on: ubuntu-latest
     container:
@@ -67,6 +33,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Fetch the installer sources
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          rm -rf stream-game-installer
+          git clone --depth 1 https://github.com/Methusan105/stream-game-installer.git stream-game-installer
 
       - name: Install build tools
         run: pacman -Syu --noconfirm --needed gcc nlohmann-json curl python namcap pacman-contrib github-cli gtk4 pkgconf
@@ -85,10 +58,9 @@ jobs:
           cd stream-game-installer
           cpp_pack=$(grep -oP 'kVersion = "\K[^"]+' pack_game.cpp)
           cpp_inst=$(grep -oP 'kVersion = "\K[^"]+' stream_install.cpp)
-          ps1=$(grep -oP '\$script:Version = "\K[^"]+' GameInstaller.ps1)
           pkg=$(grep -oP '^pkgver=\K.*' PKGBUILD)
-          echo "pack_game $cpp_pack | stream_install $cpp_inst | GameInstaller.ps1 $ps1 | PKGBUILD $pkg"
-          if [ "$cpp_pack" != "$cpp_inst" ] || [ "$cpp_pack" != "$ps1" ] || [ "$cpp_pack" != "$pkg" ]; then
+          echo "pack_game $cpp_pack | stream_install $cpp_inst | PKGBUILD $pkg"
+          if [ "$cpp_pack" != "$cpp_inst" ] || [ "$cpp_pack" != "$pkg" ]; then
             echo "::error::version strings disagree"
             exit 1
           fi
@@ -337,4 +309,4 @@ jobs:
           gh release upload mr "$work"/packages/*.pkg.tar.zst \
             "$work/methurepos.db" "$work/methurepos.db.tar.gz" \
             "$work/methurepos.files" "$work/methurepos.files.tar.gz" \
-            GameInstaller.ps1 --repo "$GITHUB_REPOSITORY" --clobber
+            --repo "$GITHUB_REPOSITORY" --clobber
