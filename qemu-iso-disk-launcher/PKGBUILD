@@ -1,0 +1,22 @@
+pkgname=qemu-iso-disk-launcher
+pkgver=1.2.0
+pkgrel=1
+pkgdesc="GUI launcher to boot an ISO and/or a raw disk in QEMU/KVM with OVMF UEFI"
+arch=(x86_64)
+license=(GPL3)
+depends=(qt6-base qemu-desktop edk2-ovmf polkit)
+optdepends=('spice-gtk: shared clipboard with the guest')
+source=("main.cpp" "qemu-iso-disk-launcher.desktop")
+md5sums=('SKIP' 'SKIP')
+
+build() {
+  cd "$srcdir"
+  g++ -std=c++17 -O2 -fPIC $(pkg-config --cflags Qt6Widgets) main.cpp \
+    -o qemu-iso-disk-launcher $(pkg-config --libs Qt6Widgets)
+}
+
+package() {
+  install -Dm755 "$srcdir/qemu-iso-disk-launcher" "$pkgdir/usr/bin/qemu-iso-disk-launcher"
+  install -Dm644 "$srcdir/qemu-iso-disk-launcher.desktop" \
+    "$pkgdir/usr/share/applications/qemu-iso-disk-launcher.desktop"
+}

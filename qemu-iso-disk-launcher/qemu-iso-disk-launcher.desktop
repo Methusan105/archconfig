@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=QEMU ISO/Disk Launcher
+Comment=Boot an ISO and/or a raw disk in QEMU with UEFI firmware
+Exec=qemu-iso-disk-launcher
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Utility;

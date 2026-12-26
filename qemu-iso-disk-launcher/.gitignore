@@ -1,0 +1,4 @@
+*.pkg.tar.zst
+qemu-iso-disk-launcher
+src/
+pkg/
