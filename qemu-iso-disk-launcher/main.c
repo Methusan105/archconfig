@@ -219,6 +219,16 @@ static void on_process_done(GObject *source, GAsyncResult *result, gpointer data
 
 static gboolean on_start_viewer(gpointer data);
 
+static void do_launch(void);
+
+static void on_risk_response(AdwAlertDialog *dialog, const char *response, gpointer data)
+{
+    (void)dialog;
+    (void)data;
+    if (g_strcmp0(response, "go") == 0)
+        do_launch();
+}
+
 static void on_launch(GtkButton *button, gpointer data)
 {
     (void)button;
@@ -237,12 +247,25 @@ static void on_launch(GtkButton *button, gpointer data)
         g_free(disk);
         return;
     }
-    gboolean snapshot = adw_switch_row_get_active(app.snapshot_row);
-    if (!snapshot && disk) {
-        show_error("Critical Risk", "Snapshot mode is off and the drive is a live host disk. Turn snapshot mode on before booting it here.");
+    if (!adw_switch_row_get_active(app.snapshot_row) && disk) {
+        AdwDialog *dialog = adw_alert_dialog_new("Critical Risk",
+            "Direct write access granted to live host disk without snapshot mode! Proceed?");
+        adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog), "cancel", "Cancel", "go", "Proceed", NULL);
+        g_signal_connect(dialog, "response", G_CALLBACK(on_risk_response), NULL);
+        adw_dialog_present(dialog, GTK_WIDGET(app.window));
         g_free(disk);
         return;
     }
+    g_free(disk);
+    do_launch();
+}
+
+static void do_launch(void)
+{
+    gboolean boot_iso = adw_combo_row_get_selected(app.boot_row) == 0;
+    char *disk = selected_disk();
+    const char *iso = gtk_editable_get_text(GTK_EDITABLE(app.iso_row));
+    gboolean snapshot = adw_switch_row_get_active(app.snapshot_row);
     gboolean clipboard = adw_switch_row_get_active(app.clipboard_row);
 
     GPtrArray *args = g_ptr_array_new_with_free_func(g_free);
