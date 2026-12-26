@@ -34,15 +34,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed gcc nlohmann-json curl python namcap pacman-contrib github-cli gtk4 pkgconf git
+
       - name: Fetch the installer sources
         shell: bash
         run: |
           set -Eeuo pipefail
           rm -rf stream-game-installer
           git clone --depth 1 https://github.com/Methusan105/stream-game-installer.git stream-game-installer
-
-      - name: Install build tools
-        run: pacman -Syu --noconfirm --needed gcc nlohmann-json curl python namcap pacman-contrib github-cli gtk4 pkgconf
 
       - name: Create the builder user
         run: |
