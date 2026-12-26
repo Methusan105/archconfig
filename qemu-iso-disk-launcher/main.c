@@ -528,7 +528,7 @@ static void on_activate(GtkApplication *application, gpointer data)
     adw_preferences_group_set_title(options, "Execution Options");
     app.kvm_row = switch_row("Enable KVM hardware acceleration", TRUE);
     adw_preferences_group_add(options, GTK_WIDGET(app.kvm_row));
-    app.snapshot_row = switch_row("Snapshot mode (protect target drive from physical writes)", TRUE);
+    app.snapshot_row = switch_row("Snapshot mode (protect target drive from physical writes)", FALSE);
     adw_preferences_group_add(options, GTK_WIDGET(app.snapshot_row));
     app.unmount_row = switch_row("Unmount active partitions prior to VM boot", TRUE);
     adw_preferences_group_add(options, GTK_WIDGET(app.unmount_row));
