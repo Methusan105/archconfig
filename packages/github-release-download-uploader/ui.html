@@ -638,6 +638,9 @@ function applyEvent(d) {
     case 'dest':
       document.getElementById('dest').value = d.path;
       break;
+    case 'dlstatus':
+      document.getElementById('dl-status').textContent = 'Downloading: ' + d.name;
+      break;
     case 'dlprogress':
       dlRow(d.id, d.name, d.pct, d.speed, d.eta);
       document.getElementById('dl-status').textContent = 'Downloading: ' + d.name;

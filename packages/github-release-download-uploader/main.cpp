@@ -45,11 +45,18 @@ namespace {
 
 const char* kAppDirName = "github-release-download-uploader";
 const char* kUserAgent = "GitHub-Release-Download-Uploader/1.3.0";
-const char* kApiBase = "https://api.github.com";
-const char* kUploadBase = "https://uploads.github.com";
+std::string EnvOr(const char* name, const char* fallback) {
+  const char* v = std::getenv(name);
+  return (v && *v) ? std::string(v) : std::string(fallback);
+}
+// GHRU_API_BASE / GHRU_UPLOAD_BASE let the test harness point the app at a
+// local stand-in for GitHub.
+const std::string kApiBase = EnvOr("GHRU_API_BASE", "https://api.github.com");
+const std::string kUploadBase = EnvOr("GHRU_UPLOAD_BASE", "https://uploads.github.com");
 const char* kApiVersion = "2022-11-28";
 
 constexpr int kProgressTickMs = 200;
+constexpr int kMaxRetries = 2;
 constexpr int kMaxWorkers = 16;
 
 // Every message for the UI goes through this sink so the same engine can run
@@ -268,7 +275,7 @@ HttpResponse HttpRequest(const std::string& method, const std::string& url,
 }
 
 std::string ReleaseUrl(const std::string& repo, const std::string& tag) {
-  return std::string(kApiBase) + "/repos/" + repo + "/releases/tags/" + UrlEncode(tag);
+  return kApiBase + "/repos/" + repo + "/releases/tags/" + UrlEncode(tag);
 }
 
 // Release lookup by tag. A draft release is invisible to /releases/tags/<tag>,
@@ -282,7 +289,7 @@ json FetchRelease(const std::string& repo, const std::string& tag, const std::st
     return j;
   }
   HttpResponse list = HttpRequest(
-      "GET", std::string(kApiBase) + "/repos/" + repo + "/releases?per_page=100", token);
+      "GET", kApiBase + "/repos/" + repo + "/releases?per_page=100", token);
   json arr = json::parse(list.body, nullptr, false);
   if (list.code == 200 && arr.is_array()) {
     for (const auto& rel : arr) {
@@ -330,7 +337,7 @@ void CheckToken(const Config& cfg, const std::function<void(std::string)>& onOk 
             {"message", "Not signed in"}});
       return;
     }
-    HttpResponse r = HttpRequest("GET", std::string(kApiBase) + "/user", cfg.token);
+    HttpResponse r = HttpRequest("GET", kApiBase + "/user", cfg.token);
     json j = json::parse(r.body, nullptr, false);
     if (r.code == 200 && j.is_object() && j.contains("login")) {
       std::string login = j["login"].get<std::string>();
@@ -564,7 +571,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
       return false;
     }
 
-    const std::string url = std::string(kUploadBase) + "/repos/" + repo_ + "/releases/" +
+    const std::string url = kUploadBase + "/repos/" + repo_ + "/releases/" +
                             std::to_string(releaseId_) + "/assets?name=" + UrlEncode(x->name);
     CURL* h = curl_easy_init();
     if (!h) return false;
@@ -590,9 +597,8 @@ class Engine : public std::enable_shared_from_this<Engine> {
     // upload through a single connection and cap the combined throughput.
     curl_easy_setopt(h, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(h, CURLOPT_PIPEWAIT, 0L);
-    // Abort a transfer that stalls instead of hanging the whole batch.
-    curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 90L);
+    // No low-speed abort: a 2 GB upload can sit at zero bytes for minutes
+    // while the link is saturated, and killing it throws away everything sent.
 
     x->handle = h;
     x->headerList = headers;
@@ -660,7 +666,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
       if (assetId) {
         PostLog("Asset " + x->name + " already exists, replacing it\u2026", "warn");
         HttpResponse del = HttpRequest("DELETE",
-                                       std::string(kApiBase) + "/repos/" + repo_ + "/releases/assets/" +
+                                       kApiBase + "/repos/" + repo_ + "/releases/assets/" +
                                            std::to_string(assetId),
                                        token_);
         if (del.ok()) {
@@ -675,15 +681,26 @@ class Engine : public std::enable_shared_from_this<Engine> {
       }
     }
 
-    ++failed_;
     std::string why;
     if (rc != CURLE_OK)
       why = curl_easy_strerror(rc);
     else if (!apiMessage.empty())
       why = "HTTP " + std::to_string(code) + ": " + apiMessage;
-
     else
       why = "HTTP " + std::to_string(code);
+
+    // A dropped connection or a throttled socket should not cost 2 GB of
+    // transfer: try again from the start a couple of times before giving up.
+    if (x->attempt < kMaxRetries) {
+      ++x->attempt;
+      queue_.push_front(x);
+      PostLog("Retrying " + x->name + " (attempt " + std::to_string(x->attempt + 1) + " of " +
+                  std::to_string(kMaxRetries + 1) + "): " + why,
+              "warn");
+      return;
+    }
+
+    ++failed_;
     Emit({{"kind", "file_complete"}, {"id", x->id}, {"name", x->name}});
     PostLog("Failed " + x->name + " (" + why + ")", "err");
     delete x;
@@ -757,6 +774,8 @@ class Engine : public std::enable_shared_from_this<Engine> {
                       {"active", static_cast<int>(active_.size())},
                       {"workers", workers_}});
     events.push_back({{"kind", "overall"}, {"pct", std::round(pctOverall * 10.0) / 10.0}});
+    if (!active_.empty())
+      events.push_back({{"kind", "current"}, {"name", active_.begin()->second->name}});
     Emit({{"kind", "batch"}, {"events", events}});
     return shown;
   }
@@ -853,7 +872,7 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
     json meta;
     if (tag.empty()) {
       HttpResponse r = HttpRequest("GET",
-                                   std::string(kApiBase) + "/repos/" + repo + "/releases/latest",
+                                   kApiBase + "/repos/" + repo + "/releases/latest",
                                    req_.token);
       meta = json::parse(r.body, nullptr, false);
       if (meta.is_object() && meta.contains("tag_name")) tag = meta["tag_name"].get<std::string>();
@@ -984,7 +1003,7 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
   }
 
   bool StartXfer(CURLM* multi, DXfer* x) {
-    const std::string url = std::string(kApiBase) + "/repos/" + req_.repo + "/releases/assets/" +
+    const std::string url = kApiBase + "/repos/" + req_.repo + "/releases/assets/" +
                             std::to_string(remainingIds_[x]);
     const size_t have = ExistingSize(x->partPath);
     x->got = have;
@@ -1016,8 +1035,7 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(h, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(h, CURLOPT_BUFFERSIZE, 256L * 1024L);
-    curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 90L);
+    curl_easy_setopt(h, CURLOPT_TCP_KEEPALIVE, 1L);
     if (have > 0 && have < x->total)
       curl_easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(have));
 
@@ -1126,6 +1144,9 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
                       {"total", FormatSize(static_cast<double>(totalBytes_))},
                       {"active", static_cast<int>(active_.size())}});
     events.push_back({{"kind", "dloverall"}, {"pct", std::round(pctOverall * 10.0) / 10.0}});
+    if (!active_.empty())
+      events.push_back(
+          {{"kind", "dlstatus"}, {"name", active_.begin()->second->name}});
     Emit({{"kind", "batch"}, {"events", events}});
     return shown;
   }
@@ -1146,7 +1167,7 @@ class DownloadEngine : public std::enable_shared_from_this<DownloadEngine> {
 void LoadReleasesAsync(Config cfg) {
   std::thread([cfg]() {
     HttpResponse r = HttpRequest(
-        "GET", std::string(kApiBase) + "/repos/" + cfg.repo + "/releases?per_page=100", cfg.token);
+        "GET", kApiBase + "/repos/" + cfg.repo + "/releases?per_page=100", cfg.token);
     json arr = json::parse(r.body, nullptr, false);
     if (r.code != 200 || !arr.is_array()) {
       std::string why = r.err.empty() ? ("HTTP " + std::to_string(r.code)) : r.err;
@@ -1203,7 +1224,7 @@ void DeleteAssetAsync(Config cfg, long long assetId, std::string name) {
   std::thread([cfg, assetId, name]() {
     HttpResponse r = HttpRequest(
         "DELETE",
-        std::string(kApiBase) + "/repos/" + cfg.repo + "/releases/assets/" +
+        kApiBase + "/repos/" + cfg.repo + "/releases/assets/" +
             std::to_string(assetId),
         cfg.token);
     if (r.ok()) {
@@ -1278,6 +1299,8 @@ class MainFrame : public wxFrame {
               "    dlPage: !!document.getElementById('page-download'),"
               "    tokenSaved: document.getElementById('token').value.length > 0,"
               "    fill: fill ? fill.style.transform : 'missing',"
+              "    overallBar: document.getElementById('overall-bar').style.transform,"
+              "    speedTile: document.getElementById('st-speed').textContent,"
               "    rowText: document.querySelector('#active-uploads .upload-meta').textContent"
               "  }));"
               "}));");
@@ -1616,7 +1639,7 @@ int RunCli(int argc, char** argv) {
     if (std::strcmp(argv[i], "--verify") == 0) verifyOnly = true;
 
   if (verifyOnly) {
-    HttpResponse r = HttpRequest("GET", std::string(kApiBase) + "/user", token);
+    HttpResponse r = HttpRequest("GET", kApiBase + "/user", token);
     json j = json::parse(r.body, nullptr, false);
     std::printf("{\"code\": %ld, \"login\": \"%s\", \"error\": \"%s\"}\n", r.code,
                 j.is_object() && j.contains("login") ? j["login"].get<std::string>().c_str() : "",
@@ -1631,7 +1654,7 @@ int RunCli(int argc, char** argv) {
       return 2;
     }
     json meta = tag.empty()
-                    ? json::parse(HttpRequest("GET", std::string(kApiBase) + "/repos/" + repo +
+                    ? json::parse(HttpRequest("GET", kApiBase + "/repos/" + repo +
                                                        "/releases/latest", token).body,
                                   nullptr, false)
                     : FetchRelease(repo, tag, token, nullptr);
@@ -1686,6 +1709,14 @@ int RunCli(int argc, char** argv) {
       const std::string kind = p.value("kind", "");
       if (kind == "log") {
         std::printf("%s\n", p.value("msg", "").c_str());
+      } else if (kind == "batch") {
+        for (const auto& e : p.value("events", json::array())) {
+          if (e.value("kind", "") == "dlprogress" || e.value("kind", "") == "progress")
+            std::printf("\r  %s %5.1f%% %s -> %s   ", e.value("name", "").c_str(),
+                        e.value("pct", 0.0), e.value("speed", "").c_str(),
+                        e.value("eta", "").c_str());
+        }
+        std::fflush(stdout);
       } else if (kind == "aggregate") {
         std::printf("\r[combined %s  eta %s  active %d]   ", p.value("speed", "").c_str(),
                     p.value("eta", "").c_str(), p.value("active", 0));
