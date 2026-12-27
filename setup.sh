@@ -503,7 +503,7 @@ grub-install \
     --recheck
 
 #################################################
-# ARCH ISO + WINDOWS INSTALLER
+# ARCH ISO INSTALLER
 #################################################
 
 echo "=== Configuring custom GRUB entries ==="
@@ -514,7 +514,6 @@ touch "$CUSTOM_FILE"
 
 # Remove our previous custom entries if the script has been run before.
 sed -i '/menuentry "Arch Linux Installer ISO"/,/^}/d' "$CUSTOM_FILE"
-sed -i '/menuentry "Windows Installer"/,/^}/d' "$CUSTOM_FILE"
 
 cat >> "$CUSTOM_FILE" <<'EOF'
 
@@ -525,12 +524,6 @@ menuentry "Arch Linux Installer ISO" --id arch-installer {
     initrd (loop)/arch/boot/x86_64/initramfs-linux.img
 }
 
-menuentry "Windows Installer" {
-    insmod part_gpt
-    insmod fat
-    search --no-floppy --fs-uuid --set=root 02D4-2D14
-    chainloader /efi/boot/bootx64.efi
-}
 
 EOF
 
@@ -669,7 +662,6 @@ echo "- VSCodium"
 echo "- GRUB"
 echo "- os-prober"
 echo "- Arch Installer GRUB entry"
-echo "- Windows Installer GRUB entry"
 echo "- Windows aliases"
 echo ""
 echo "User: $REAL_USER"

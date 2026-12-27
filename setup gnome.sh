@@ -420,18 +420,18 @@ else
     echo 'GRUB_DISABLE_OS_PROBER=false' >> /etc/default/grub
 fi
 
-echo "=== Installing hacker GRUB theme ==="
-THEME_SRC="$SCRIPT_DIR/grub-theme-hacker"
-THEME_DST="/boot/grub/themes/hacker"
+echo "=== Installing BigSur GRUB theme ==="
+THEME_SRC="$SCRIPT_DIR/grub-theme-bigsur"
+THEME_DST="/boot/grub/themes/bigsur"
 if [[ -f "$THEME_SRC/theme.txt" ]]; then
     mkdir -p "$THEME_DST"
     cp -r "$THEME_SRC"/. "$THEME_DST"/
     if grep -q '^GRUB_THEME=' /etc/default/grub; then
-        sed -i 's|^GRUB_THEME=.*|GRUB_THEME="/boot/grub/themes/hacker/theme.txt"|' /etc/default/grub
+        sed -i 's|^GRUB_THEME=.*|GRUB_THEME="/boot/grub/themes/bigsur/theme.txt"|' /etc/default/grub
     elif grep -q '^#GRUB_THEME=' /etc/default/grub; then
-        sed -i 's|^#GRUB_THEME=.*|GRUB_THEME="/boot/grub/themes/hacker/theme.txt"|' /etc/default/grub
+        sed -i 's|^#GRUB_THEME=.*|GRUB_THEME="/boot/grub/themes/bigsur/theme.txt"|' /etc/default/grub
     else
-        echo 'GRUB_THEME="/boot/grub/themes/hacker/theme.txt"' >> /etc/default/grub
+        echo 'GRUB_THEME="/boot/grub/themes/bigsur/theme.txt"' >> /etc/default/grub
     fi
 else
     echo "WARNING: GRUB theme assets not found at $THEME_SRC"
@@ -455,7 +455,7 @@ grub-install \
     --recheck
 
 #################################################
-# ARCH ISO + WINDOWS INSTALLER CUSTOM GRUB
+# ARCH ISO INSTALLER CUSTOM GRUB
 #################################################
 
 echo "=== Configuring custom GRUB entries ==="
@@ -463,31 +463,17 @@ CUSTOM_FILE="/etc/grub.d/40_custom"
 touch "$CUSTOM_FILE"
 
 sed -i '/menuentry "Arch Linux Installer ISO"/,/^}/d' "$CUSTOM_FILE"
-sed -i '/menuentry "Windows Installer"/,/^}/d' "$CUSTOM_FILE"
 
-# Both entries point at filesystem UUIDs instead of a hardcoded hd0,gpt7, so
-# they keep working after a re-partition. Show this machine's layout with:
+# The entry points at a filesystem UUID instead of a hardcoded hd0,gpt7, so it
+# keeps working after a re-partition. Show this machine's layout with:
 #   lsblk -o NAME,SIZE,FSTYPE,UUID,LABEL
 #
 #   ISO_UUID       filesystem that holds archlinux-x86_64.iso at its root.
 #                  Nothing sensible to guess here - set it or the entry is skipped.
-#   WIN_ESP_UUID   the *Windows* ESP. This laptop has two vfat partitions, so it
-#                  is auto-detected as the only vfat that is not Arch's own ESP
-#                  (the one mounted at $EFI_DIR); override it if that guess is wrong.
 #
-# A value that cannot be resolved skips its entry with a warning rather than
+# A value that cannot be resolved skips the entry with a warning rather than
 # writing a menu entry that fails at boot.
 ISO_UUID="${ISO_UUID:-}"
-WIN_ESP_UUID="${WIN_ESP_UUID:-}"
-
-ARCH_ESP_UUID="$(blkid -s UUID -o value "$(findmnt -no SOURCE "$EFI_DIR")" 2>/dev/null || true)"
-
-if [[ -z "$WIN_ESP_UUID" ]]; then
-    mapfile -t NON_ARCH_ESP < <(lsblk -rno NAME,FSTYPE,UUID | awk -v arch="$ARCH_ESP_UUID" '$2 == "vfat" && $3 != arch && $3 != "" { print $3 }')
-    if [[ ${#NON_ARCH_ESP[@]} -eq 1 ]]; then
-        WIN_ESP_UUID="${NON_ARCH_ESP[0]}"
-    fi
-fi
 
 if [[ -n "$ISO_UUID" ]]; then
     cat >> "$CUSTOM_FILE" <<'EOF'
@@ -503,20 +489,6 @@ EOF
     sed -i "s|__ISO_UUID__|$ISO_UUID|g" "$CUSTOM_FILE"
 else
     echo "WARNING: ISO_UUID is unset; skipping the Arch installer ISO entry."
-fi
-
-if [[ -n "$WIN_ESP_UUID" ]]; then
-    cat >> "$CUSTOM_FILE" <<'EOF'
-menuentry "Windows Installer" {
-    insmod part_gpt
-    insmod fat
-    search --no-floppy --fs-uuid --set=root __WIN_ESP_UUID__
-    chainloader /efi/boot/bootx64.efi
-}
-EOF
-    sed -i "s|__WIN_ESP_UUID__|$WIN_ESP_UUID|g" "$CUSTOM_FILE"
-else
-    echo "WARNING: could not pick a Windows ESP; skipping the Windows installer entry."
 fi
 
 chmod +x "$CUSTOM_FILE"
