@@ -416,7 +416,7 @@ if [[ $IS_CONTAINER -eq 0 ]]; then
         exit 1
     fi
 
-    GRUB_CMDLINE='systemd.show_status=true mem_sleep_default=deep acpi_osi=Linux pcie_aspm=off ignore_loglevel systemd.log_level=debug systemd.log_target=kmsg log_buf_len=16M devkmsg=on'
+    GRUB_CMDLINE='systemd.show_status=true mem_sleep_default=deep acpi_osi=Linux pcie_aspm=off'
 
     if grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub; then
         sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE\"|" /etc/default/grub
