@@ -1,81 +1,81 @@
-# Hacker terminal GRUB theme
+# macOS Liquid Glass GRUB theme
 
 title-text: ""
-desktop-color: "#000000"
+desktop-color: "#05060b"
 desktop-image: "background.png"
 
 terminal-box: "terminal_box_*.png"
-terminal-font: "Hacker Mono Regular 18"
+terminal-font: "SF Pro Display Regular 16"
 terminal-left: "8%"
 terminal-top: "10%"
 terminal-width: "84%"
 terminal-height: "84%"
 
-message-font: "Hacker Mono Regular 18"
-message-color: "#00ff00"
-message-bg-color: "#000000"
+message-font: "SF Pro Display Regular 16"
+message-color: "#ffffff"
+message-bg-color: "#1c1c1e"
 
 + label {
-	top = 112
+	top = 104
 	left = 0
 	width = 100%
-	height = 48
-	text = "root@archlinux:~# ./boot --select"
+	height = 46
+	text = "Boot Manager"
 	align = "center"
-	font = "Hacker Mono Regular 36"
-	color = "#00ff00"
+	font = "SF Pro Display Semibold 34"
+	color = "#ffffff"
 }
 
 + label {
-	top = 176
+	top = 158
 	left = 0
 	width = 100%
-	height = 26
-	text = "[ SELECT BOOT TARGET ]"
+	height = 24
+	text = "Select a system to start"
 	align = "center"
-	font = "Hacker Mono Regular 18"
-	color = "#00c000"
+	font = "SF Pro Display Regular 16"
+	color = "#c7c9d1"
 }
 
 + boot_menu {
-	left = 20%
-	width = 60%
-	top = 260
-	height = 240
-	item_font = "Hacker Mono Regular 26"
-	item_color = "#00cc00"
-	selected_item_font = "Hacker Mono Regular 26"
-	selected_item_color = "#002200"
+	left = 30%
+	width = 40%
+	top = 250
+	height = 300
+	item_font = "SF Pro Display Regular 22"
+	item_color = "#f2f3f7"
+	selected_item_font = "SF Pro Display Regular 22"
+	selected_item_color = "#ffffff"
 	selected_item_pixmap_style = "select_*.png"
 	icon_width = 0
 	icon_height = 0
-	item_height = 46
-	item_padding = 14
-	item_spacing = 6
-	menu_pixmap_style = "boot_menu_*.png"
+	item_height = 52
+	item_padding = 18
+	item_spacing = 14
+	menu_pixmap_style = "menu_*.png"
 }
 
 + label {
-	top = 872
+	top = 866
 	left = 0
 	width = 100%
-	height = 26
+	height = 24
 	text = "@KEYMAP_MIDDLE@"
 	align = "center"
-	font = "Hacker Mono Regular 18"
-	color = "#00b000"
+	font = "SF Pro Display Regular 16"
+	color = "#c7c9d1"
 }
 
 + progress_bar {
 	id = "__timeout__"
-	left = 25%
-	width = 50%
-	top = 918
-	height = 18
-	font = "Hacker Mono Regular 18"
-	text_color = "#00ff00"
-	fg_color = "#00ff00"
-	bg_color = "#062906"
-	border_color = "#00a000"
+	left = 32%
+	width = 36%
+	top = 912
+	height = 26
+	font = "SF Pro Display Regular 16"
+	text_color = "#ffffff"
+	fg_color = "#6fb4ff"
+	bg_color = "#2a2d3a"
+	border_color = "#5c6070"
 	text = "@TIMEOUT_NOTIFICATION_LONG@"
 }
