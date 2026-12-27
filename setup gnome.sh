@@ -391,7 +391,7 @@ if [[ ! -f /etc/default/grub ]]; then
     exit 1
 fi
 
-GRUB_CMDLINE="systemd.show_status=true mem_sleep_default=deep acpi_osi=Linux pcie_aspm=off ignore_loglevel systemd.log_level=debug systemd.log_target=kmsg log_buf_len=16M devkmsg=on"
+GRUB_CMDLINE="systemd.show_status=true mem_sleep_default=deep acpi_osi=Linux pcie_aspm=off"
 
 if grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub; then
     sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE\"|" /etc/default/grub
@@ -418,6 +418,23 @@ if grep -q '^GRUB_DISABLE_OS_PROBER=' /etc/default/grub; then
     sed -i 's/^GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub
 else
     echo 'GRUB_DISABLE_OS_PROBER=false' >> /etc/default/grub
+fi
+
+echo "=== Installing hacker GRUB theme ==="
+THEME_SRC="$SCRIPT_DIR/grub-theme-hacker"
+THEME_DST="/boot/grub/themes/hacker"
+if [[ -f "$THEME_SRC/theme.txt" ]]; then
+    mkdir -p "$THEME_DST"
+    cp -r "$THEME_SRC"/. "$THEME_DST"/
+    if grep -q '^GRUB_THEME=' /etc/default/grub; then
+        sed -i 's|^GRUB_THEME=.*|GRUB_THEME="/boot/grub/themes/hacker/theme.txt"|' /etc/default/grub
+    elif grep -q '^#GRUB_THEME=' /etc/default/grub; then
+        sed -i 's|^#GRUB_THEME=.*|GRUB_THEME="/boot/grub/themes/hacker/theme.txt"|' /etc/default/grub
+    else
+        echo 'GRUB_THEME="/boot/grub/themes/hacker/theme.txt"' >> /etc/default/grub
+    fi
+else
+    echo "WARNING: GRUB theme assets not found at $THEME_SRC"
 fi
 
 echo "=== Detecting EFI partition ==="
