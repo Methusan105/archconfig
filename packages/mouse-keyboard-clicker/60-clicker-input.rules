@@ -1,0 +1,3 @@
+# Lets members of the input group create the clicker's virtual keyboard and
+# mouse through /dev/uinput without running as root.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660"

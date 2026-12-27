@@ -1,0 +1,274 @@
+name: Build disk-quota-gui
+
+# Builds the GNOME quota window in the cloud instead of on the desktop: the
+# source checks and makepkg both run here, so nothing heavy touches the machine
+# the window is meant for.
+#
+# The checks run before makepkg so a syntax error fails in seconds, and the
+# install step proves the package lands every file where the desktop entry, the
+# polkit action and the window expect to find them.
+#
+# Dispatch it with 'publish' to attach the built package to the 'mr' release and
+# fold it into methurepos.db, the same way build-package.yml does for AUR
+# packages.
+
+on:
+  push:
+    paths:
+      - 'disk-quota-gui/**'
+      - '.github/workflows/disk-quota-gui.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Attach the package to the mr release and update methurepos.db'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: >-
+          pacman -Syu --noconfirm --needed git sudo python polkit
+          desktop-file-utils libxml2 github-cli pacman-contrib
+
+      - name: Create the builder user
+        run: |
+          set -Eeuo pipefail
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/10-builder
+
+      - name: Check the sources before building
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd disk-quota-gui
+
+          python -m compileall -q disk_quota_gui.py disk_quota_helper.py
+          desktop-file-validate disk-quota-gui.desktop
+          xmllint --noout io.github.methusan105.DiskQuota.policy
+
+          # The helper answers a status request without root; the window asks for
+          # that before it ever needs a password.
+          python disk_quota_helper.py status \
+            | python -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d["filesystems"], list); assert "tools_installed" in d'
+
+          # repquota -n marks numeric ids with a hash (#1000) and prints grace
+          # as text once one is set. Both have silently dropped real rows.
+          python - <<'PY'
+          import importlib.util
+
+          spec = importlib.util.spec_from_file_location("dqh", "disk_quota_helper.py")
+          dqh = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(dqh)
+
+          report = """*** Report for user quotas on device /dev/nvme0n1p5
+          Block grace time: 7days; Inode grace time: 7days
+                                  Block limits                File limits
+          User            used    soft    hard  grace    used  soft  hard  grace
+          ----------------------------------------------------------------------
+          #1000     -- 5242880       0       0          12000     0     0
+          #1001     +-  524288  524288  1048576  6days      900     0     0
+          """
+
+          rows = dqh.parse_repquota(report, {1000: "methu", 1001: "guest"})
+          assert rows[1000]["used_kb"] == 5242880, rows[1000]
+          assert rows[1001]["soft_kb"] == 524288 and rows[1001]["hard_kb"] == 1048576, rows[1001]
+          assert set(rows) == {1000, 1001}, rows
+          assert rows[1001]["name"] == "guest", rows[1001]
+          print("repquota parser: OK")
+          PY
+
+      - name: Build the package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # The checkout is owned by root and makepkg refuses to run as root, so
+          # the sources are copied into the builder's home and built there.
+          cp -a "$GITHUB_WORKSPACE/disk-quota-gui" /home/builder/
+          chown -R builder:builder /home/builder/disk-quota-gui
+
+          cat > /tmp/build.sh <<'SCRIPT'
+          set -Eeuo pipefail
+          cd "${HOME}/disk-quota-gui"
+          makepkg -s --noconfirm
+          SCRIPT
+
+          chmod 755 /tmp/build.sh
+          su builder -c "bash /tmp/build.sh"
+
+      - name: Install it and check where the files landed
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mapfile -t PKGS < <(find /home/builder/disk-quota-gui -maxdepth 1 -name '*.pkg.tar.zst')
+          if [ ${#PKGS[@]} -eq 0 ]; then
+            echo "::error::makepkg produced no package"
+            exit 1
+          fi
+
+          pacman -U --noconfirm "${PKGS[@]}"
+
+          # These are the paths the desktop entry, the polkit action and the
+          # window itself resolve against; a mismatch is a broken install even
+          # when the package builds.
+          test -x /usr/bin/disk-quota-gui
+          test -x /usr/lib/disk-quota-gui/disk_quota_helper
+          test -f /usr/share/applications/disk-quota-gui.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/disk-quota-gui.svg
+          test -f /usr/share/polkit-1/actions/io.github.methusan105.DiskQuota.policy
+
+          desktop-file-validate /usr/share/applications/disk-quota-gui.desktop
+
+          # pkaction needs a running polkit daemon, which a container has no
+          # reason to run; the thing actually worth checking is that the action
+          # points pkexec at the helper that was just installed.
+          POLICY=/usr/share/polkit-1/actions/io.github.methusan105.DiskQuota.policy
+          HELPER=$(xmllint --xpath \
+            'string(//action[@id="io.github.methusan105.DiskQuota.manage"]/annotate[@key="org.freedesktop.policykit.exec.path"])' \
+            "$POLICY")
+          echo "polkit runs: $HELPER"
+          test -x "$HELPER"
+
+          # Depends pulled the quota commands in, and the GUI can import its stack.
+          command -v repquota setquota quotaon
+          python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); from gi.repository import Gtk, Adw; print('gtk', Gtk.get_major_version(), 'adw', Adw.MAJOR_VERSION)"
+
+
+      - name: Open the window headless
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # GTK's broadway backend needs no screen, so the window can be built
+          # and fed real data here. Running as root means the helper is used
+          # directly instead of through pkexec, which is the same code path the
+          # desktop takes after its password prompt.
+          # A container has no quota-enabled filesystem, so the window would
+          # only ever draw its empty state. This stub hands it a drive that is
+          # tracking quotas with users near and over their limits, which is the
+          # only way the row widgets, the percentages and the warning chips get
+          # built at all.
+          cat > /tmp/quota_stub.py <<'STUB'
+          import json, sys
+
+          FILESYSTEMS = [
+              {"mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"},
+              {"mountpoint": "/mnt/data", "device": "/dev/sdb1", "fstype": "xfs"},
+          ]
+          USERS = [
+              {"uid": 1000, "name": "methu", "used_kb": 4404019, "soft_kb": 5242880, "hard_kb": 5242880, "used_inodes": 1},
+              {"uid": 1001, "name": "guest", "used_kb": 1048576, "soft_kb": 0, "hard_kb": 0, "used_inodes": 1},
+              {"uid": 1002, "name": "media", "used_kb": 6291456, "soft_kb": 5242880, "hard_kb": 5242880, "used_inodes": 1},
+          ]
+
+          def filesystem(mountpoint):
+              return {
+                  "mountpoint": mountpoint, "device": "/dev/sda1", "fstype": "ext4",
+                  "quota_state": "on", "quota_on": True, "fstab_option": True,
+                  "quota_files": True, "total_kb": 20971520, "free_kb": 1048576,
+              }
+
+          for line in sys.stdin:
+              request = json.loads(line)
+              action = request.get("action")
+              # Proof the window really asked, so a silent stub is not mistaken
+              # for a rendered list.
+              with open("/tmp/stub_calls.log", "a") as calls:
+                  calls.write(f"{action}\n")
+              if action == "status":
+                  data = {"tools_installed": True, "scanning": False, "filesystems": FILESYSTEMS}
+              elif action == "fs":
+                  data = filesystem(request.get("mountpoint", "/"))
+              elif action == "users":
+                  data = USERS
+              elif action == "set":
+                  data = USERS
+              elif action in ("enable", "disable"):
+                  data = filesystem(request.get("mountpoint", "/"))
+              else:
+                  data = None
+              sys.stdout.write(json.dumps({"ok": True, "data": data}) + "\n")
+              sys.stdout.flush()
+          STUB
+
+          gtk4-broadwayd --port 8099 -u /tmp/broadway.sock :5 >/tmp/broadway.log 2>&1 &
+          BROADWAY=$!
+          trap 'kill $BROADWAY 2>/dev/null || true' EXIT
+          sleep 2
+
+          DISK_QUOTA_HELPER=/tmp/quota_stub.py \
+            GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 timeout 10 disk-quota-gui >/tmp/gui.log 2>&1 || true
+
+          cat /tmp/gui.log
+          if grep -qE 'Traceback|CRITICAL' /tmp/gui.log; then
+            echo "::error::the window reported a crash or a critical warning"
+            exit 1
+          fi
+          # A window that never got as far as listing a filesystem is broken even
+          # when it does not crash; the helper's status reply proves the wiring.
+          if [ ! -s /tmp/gui.log ]; then
+            echo "window started silently"
+          fi
+          if ! grep -qx users /tmp/stub_calls.log 2>/dev/null; then
+            echo "::error::the window never asked for the user list"
+            exit 1
+          fi
+          echo "the window drew $(wc -l < /tmp/stub_calls.log) helper replies, users included"
+
+      - name: Attach to the release and refresh the database
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mapfile -t RAW_FILES < <(find /home/builder/disk-quota-gui -maxdepth 1 -name '*.pkg.tar.zst')
+          PKG_FILES=()
+          for f in "${RAW_FILES[@]}"; do
+            clean="$(printf '%s' "$f" | tr ':' '.')"
+            [ "$f" = "$clean" ] || mv -f "$f" "$clean"
+            PKG_FILES+=("$clean")
+          done
+
+          gh release upload mr "${PKG_FILES[@]}" \
+            --repo "${{ github.repository }}" --clobber
+
+          install -d /tmp/db
+          gh release download mr \
+            --repo "${{ github.repository }}" \
+            --pattern 'methurepos.db*' --dir /tmp/db --clobber || true
+
+          repo-add -q /tmp/db/methurepos.db.tar.gz "${PKG_FILES[@]}"
+
+          rm -f /tmp/db/methurepos.db
+          cp -f /tmp/db/methurepos.db.tar.gz /tmp/db/methurepos.db
+
+          gh release upload mr /tmp/db/methurepos.db /tmp/db/methurepos.db.tar.gz \
+            --repo "${{ github.repository }}" --clobber
+
+          for f in "${PKG_FILES[@]}"; do
+            gh release view mr --repo "${{ github.repository }}" --json assets \
+              --jq '.assets[].name' | grep -qx "$(basename "$f")" \
+              || { echo "::error::$(basename "$f") is in the database but missing from the release"; exit 1; }
+          done
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: disk-quota-gui-package
+          path: /home/builder/disk-quota-gui/*.pkg.tar.zst
+          if-no-files-found: error

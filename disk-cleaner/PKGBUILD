@@ -1,0 +1,40 @@
+# Maintainer: Methusan105 <methusan105@users.noreply.github.com>
+pkgname=disk-cleaner
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="GNOME window that shows where disk space went and clears what rebuilds itself"
+arch=('any')
+url="https://github.com/Methusan105/archconfig"
+license=('MIT')
+depends=('python' 'python-gobject' 'gtk4' 'libadwaita' 'polkit' 'util-linux')
+optdepends=('pacman-contrib: paccache keeps the newest package version instead of clearing the cache')
+makedepends=('python')
+options=('!strip')
+
+source=('disk_cleaner.py'
+        'disk_cleaner_helper.py'
+        'disk-cleaner.desktop'
+        'disk-cleaner.svg'
+        'io.github.methusan105.DiskCleaner.policy'
+        'LICENSE')
+sha256sums=('be560800438b8401f8d80910628e475a2194395ceb4e73bf85905e98283ae621'
+            '2defab06c19191ea9f4d77003fbcae3a7428c948d135b74f1eaf41a8c55072fb'
+            'a28f807321363d5086d2b5785aff17a94ff7f2d4890bff5a2c62c0649ccc56a7'
+            '02eadce5c954263966007324034ed2956328193576001fc855dabecb58d09ce3'
+            '38c83b14b5453cc62bfb95a260f38de556d7c7c40c366c861b9bf93a39545a17'
+            '31352c710ce288f48e18e5ab221bf44cc3ce59c8cd349eb61a57fce70ff563fc')
+
+check() {
+  python -m compileall -q disk_cleaner.py disk_cleaner_helper.py
+  python disk_cleaner_helper.py status >/dev/null
+}
+
+package() {
+  install -Dm755 disk_cleaner.py "$pkgdir/usr/bin/disk-cleaner"
+  install -Dm755 disk_cleaner_helper.py "$pkgdir/usr/lib/disk-cleaner/disk_cleaner_helper"
+  install -Dm644 disk-cleaner.desktop "$pkgdir/usr/share/applications/disk-cleaner.desktop"
+  install -Dm644 disk-cleaner.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/disk-cleaner.svg"
+  install -Dm644 io.github.methusan105.DiskCleaner.policy \
+    "$pkgdir/usr/share/polkit-1/actions/io.github.methusan105.DiskCleaner.policy"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
