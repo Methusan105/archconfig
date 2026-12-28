@@ -353,7 +353,12 @@ while IFS= read -r elf; do
         missing=$((missing + 1))
     done < <(LD_LIBRARY_PATH="$work/pkg/opt/orchard/lib:$work/pkg/opt/orchard" \
         ldd "$elf" 2>/dev/null | grep 'not found' || true)
-done < <(find "$work/pkg/opt" -type f \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \))
+# Only the package's own programs are checked. The bundled libraries may link
+# what the system provides (GTK, cairo, X11) and the build container has none
+# of that installed, so checking them here would only report the container's
+# emptiness.
+done < <(find "$work/pkg/opt" -type f -not -path "$work/pkg/opt/orchard/*" \
+    \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \))
 
 qt_from=$(LD_LIBRARY_PATH="$work/pkg/opt/orchard/lib:$work/pkg/opt/orchard" \
     ldd "$work/pkg$main_bin" | awk '/libQt6Core\.so/ {print $3}' || true)
