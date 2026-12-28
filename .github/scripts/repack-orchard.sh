@@ -59,6 +59,26 @@ if [ -d "$work/pkg/opt/orchard/lib" ] && [ "$force" -eq 0 ]; then
     exit 1
 fi
 
+# The 2.x builds shipped /opt/orchard/orchard; 3.0.0 ships an updater under
+# /opt/orchard-updater/ that downloads and starts the player itself. Either way
+# the launcher is the one place the environment is set, and the updater passes
+# it on to the child it starts, so the bundled stack reaches the binary that
+# actually loads Qt.
+main_bin=''
+if [ -x "$work/pkg/opt/orchard/orchard" ]; then
+    main_bin=/opt/orchard/orchard
+else
+    first=$(find "$work/pkg/opt" -maxdepth 2 -type f -perm -u+x -print -quit 2>/dev/null || true)
+    if [ -n "$first" ]; then
+        main_bin=/${first#"$work/pkg"/}
+    fi
+fi
+if [ -z "$main_bin" ]; then
+    echo "error: no executable found under /opt to point the launcher at" >&2
+    exit 1
+fi
+echo "== launcher will exec $main_bin"
+
 # ---------------------------------------------------------------- snapshot db
 
 echo "== pinning pacman to the $snapshot snapshot"
@@ -250,13 +270,13 @@ cp -af "$work/bundle/lib/." "$work/pkg/opt/orchard/lib/"
 
 # The loader path has to reach the bundled stack, and Qt has to be told where
 # its plugins and QML modules went.
-cat > "$work/pkg/usr/bin/orchard" <<'LAUNCHER'
+cat > "$work/pkg/usr/bin/orchard" <<LAUNCHER
 #!/bin/sh
 export ORCHARD_PACKAGE_MANAGED=1
-export LD_LIBRARY_PATH="/opt/orchard/lib:/opt/orchard${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export QT_PLUGIN_PATH="/opt/orchard/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
-export QML2_IMPORT_PATH="/opt/orchard/qt6/qml${QML2_IMPORT_PATH:+:$QML2_IMPORT_PATH}"
-exec /opt/orchard/orchard "$@"
+export LD_LIBRARY_PATH="/opt/orchard/lib:/opt/orchard\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+export QT_PLUGIN_PATH="/opt/orchard/qt6/plugins\${QT_PLUGIN_PATH:+:\$QT_PLUGIN_PATH}"
+export QML2_IMPORT_PATH="/opt/orchard/qt6/qml\${QML2_IMPORT_PATH:+:\$QML2_IMPORT_PATH}"
+exec $main_bin "\$@"
 LAUNCHER
 chmod 755 "$work/pkg/usr/bin/orchard"
 
@@ -333,10 +353,16 @@ while IFS= read -r elf; do
         missing=$((missing + 1))
     done < <(LD_LIBRARY_PATH="$work/pkg/opt/orchard/lib:$work/pkg/opt/orchard" \
         ldd "$elf" 2>/dev/null | grep 'not found' || true)
-done < <(find "$work/pkg/opt/orchard" -maxdepth 1 -type f \( -name '*.so' -o -perm -u+x \))
+done < <(find "$work/pkg/opt" -type f \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \))
 
 qt_from=$(LD_LIBRARY_PATH="$work/pkg/opt/orchard/lib:$work/pkg/opt/orchard" \
-    ldd "$work/pkg/opt/orchard/orchard" | awk '/libQt6Core\.so/ {print $3}' || true)
+    ldd "$work/pkg$main_bin" | awk '/libQt6Core\.so/ {print $3}' || true)
+# 3.0.0's launcher is an updater that does not link Qt itself; the player it
+# starts does, and inherits the loader path. For that layout the presence of the
+# bundled Qt is what can be checked here.
+if [ -z "$qt_from" ] && [ -f "$work/pkg/opt/orchard/lib/libQt6Core.so.6" ]; then
+    qt_from="bundled:$work/pkg/opt/orchard/lib/libQt6Core.so.6"
+fi
 echo "== libQt6Core resolves to: ${qt_from:-unknown}"
 echo "== dependencies: ${system_deps[*]}"
 echo "== wrote $target ($(du -h "$target" | cut -f1))"
@@ -346,7 +372,7 @@ if [ "$missing" -gt 0 ]; then
     exit 1
 fi
 case $qt_from in
-    "$work/pkg/opt/orchard/lib/"*) ;;
+    "$work/pkg/opt/orchard/lib/"*|bundled:"$work/pkg/opt/orchard/lib/"*) ;;
     *) echo "error: Qt does not resolve out of the bundled stack" >&2; exit 1 ;;
 esac
 echo "== done"

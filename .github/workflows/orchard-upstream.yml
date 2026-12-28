@@ -1,0 +1,283 @@
+name: Orchard - Mirror upstream into MethuRepo
+
+# Orchard stopped shipping a pkg.tar.zst to be repacked: it now runs its own
+# signed pacman repository at https://beta.sfg545.dev/linux/arch/$arch. This
+# mirrors that package into methurepos, so the repository can be installed
+# without importing their key or adding their repository to pacman.conf.
+#
+# Upstream's database and package are verified against their signing key before
+# anything is published, and the key's fingerprint is pinned here: if upstream
+# rotates the key the run stops instead of trusting the new one blindly.
+#
+# The package keeps upstream's name and version - this is a mirror, so
+# methurepos offers exactly what upstream currently offers. orchard-git, the
+# git canary this repository used to carry, is removed when the mirror runs,
+# because the two conflict.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only report what would be mirrored'
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # 05:23 UTC, after the nightly AUR run.
+    - cron: '23 5 * * *'
+
+permissions:
+  contents: write
+
+# Shares the publisher lock with the workflows that write the same database.
+concurrency:
+  group: methurepo-publish
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: >-
+          pacman -Syu --noconfirm --needed github-cli pacman-contrib gnupg curl
+          python fakeroot binutils zstd jq
+
+      - name: Fetch and verify the upstream database
+        id: upstream
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          BASE=https://beta.sfg545.dev/linux/arch/x86_64
+          KEY_URL=https://beta.sfg545.dev/linux/orchard.asc
+          # Pinned: the fingerprint the install instructions name. A rotated key
+          # has to be accepted here by hand.
+          KEY_FPR=6D5AEBD8263F2EDC1D8C0CEA1BEF7CF96136F9CB
+
+          install -d /tmp/up /tmp/up/gnupg
+          chmod 700 /tmp/up/gnupg
+          export GNUPGHOME=/tmp/up/gnupg
+
+          curl -fsSL --max-time 60 -o /tmp/up/orchard.asc "$KEY_URL"
+          gpg --batch --quiet --import /tmp/up/orchard.asc
+          fpr=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+          if [ "$fpr" != "$KEY_FPR" ]; then
+            echo "::error::upstream signs with $fpr, this workflow pins $KEY_FPR"
+            exit 1
+          fi
+
+          curl -fsSL --max-time 60 -o /tmp/up/orchard.db "$BASE/orchard.db"
+          curl -fsSL --max-time 60 -o /tmp/up/orchard.db.sig "$BASE/orchard.db.sig"
+          gpg --batch --verify /tmp/up/orchard.db.sig /tmp/up/orchard.db
+
+          python3 - /tmp/up/orchard.db /tmp/up/entry.txt <<'PY'
+          import sys
+          import tarfile
+
+          db_path, out_path = sys.argv[1], sys.argv[2]
+          with tarfile.open(db_path, "r:gz") as db:
+              for member in db.getmembers():
+                  if not member.name.endswith("/desc"):
+                      continue
+                  lines = [l for l in db.extractfile(member).read().decode().splitlines() if l]
+                  fields, key = {}, None
+                  for line in lines:
+                      if line.startswith("%") and line.endswith("%"):
+                          key = line.strip("%")
+                      elif key and line != "":
+                          fields.setdefault(key, line)
+                  if fields.get("NAME"):
+                      open(out_path, "w").write("\n".join([
+                          fields.get("NAME", ""),
+                          fields.get("VERSION", ""),
+                          fields.get("FILENAME", ""),
+                          fields.get("SHA256SUM", ""),
+                      ]) + "\n")
+                      break
+          PY
+
+          mapfile -t entry < /tmp/up/entry.txt
+          echo "upstream: ${entry[0]:-} ${entry[1]:-} (${entry[2]:-})"
+          {
+            echo "name=${entry[0]:-}"
+            echo "version=${entry[1]:-}"
+            echo "filename=${entry[2]:-}"
+            echo "sha256=${entry[3]:-}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ -z "${entry[0]:-}" ] || [ -z "${entry[2]:-}" ]; then
+            echo "::error::the upstream database has no package entry"
+            exit 1
+          fi
+
+      - name: Compare with what methurepos carries
+        id: diff
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.db*' --dir /tmp/up/db --clobber
+          gh release download mr --repo "$GITHUB_REPOSITORY" \
+            --pattern 'methurepos.files*' --dir /tmp/up/db --clobber || true
+
+          python3 - /tmp/up/db/methurepos.db.tar.gz "${{ steps.upstream.outputs.name }}" <<'PY' > /tmp/up/now.txt
+          import sys
+          import tarfile
+
+          db_path, wanted = sys.argv[1], sys.argv[2]
+          with tarfile.open(db_path, "r:gz") as db:
+              for member in db.getmembers():
+                  if not member.name.endswith("/desc"):
+                      continue
+                  lines = [l for l in db.extractfile(member).read().decode().splitlines() if l]
+                  fields, key = {}, None
+                  for line in lines:
+                      if line.startswith("%") and line.endswith("%"):
+                          key = line.strip("%")
+                      elif key and line != "":
+                          fields.setdefault(key, line)
+                  if fields.get("NAME") == wanted:
+                      print(fields.get("VERSION", ""))
+                      print(fields.get("FILENAME", ""))
+                      break
+          PY
+
+          mapfile -t now < /tmp/up/now.txt
+          repo_version=${now[0]:-}
+          echo "methurepos has: ${repo_version:-nothing}"
+
+          # A repack carries pkgrel 1.1 where upstream has 1, so only the version
+          # before the pkgrel is compared.
+          repo_base=${repo_version%-*}
+          upstream_base=${{ steps.upstream.outputs.version }}
+          upstream_base=${upstream_base%-*}
+
+          if [ -n "$repo_base" ] && [ "$repo_base" = "$upstream_base" ]; then
+            echo "action=current" >> "$GITHUB_OUTPUT"
+            echo "already at the upstream version"
+          else
+            echo "action=publish" >> "$GITHUB_OUTPUT"
+            echo "methurepos will move ${repo_version:-nothing} -> ${{ steps.upstream.outputs.version }}"
+          fi
+
+      - name: Mirror the package
+        if: steps.diff.outputs.action == 'publish'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          BASE=https://beta.sfg545.dev/linux/arch/x86_64
+          NAME="${{ steps.upstream.outputs.name }}"
+          FILE="${{ steps.upstream.outputs.filename }}"
+          export GNUPGHOME=/tmp/up/gnupg
+
+          curl -fsSL --max-time 600 -o "/tmp/up/$FILE" "$BASE/$FILE"
+          curl -fsSL --max-time 60 -o "/tmp/up/$FILE.sig" "$BASE/$FILE.sig"
+
+          # The signature says upstream made it, the checksum says it is the file
+          # their database describes.
+          gpg --batch --verify "/tmp/up/$FILE.sig" "/tmp/up/$FILE"
+          actual=$(sha256sum "/tmp/up/$FILE" | cut -d' ' -f1)
+          if [ "$actual" != "${{ steps.upstream.outputs.sha256 }}" ]; then
+            echo "::error::$FILE hashes to $actual, upstream's database says ${{ steps.upstream.outputs.sha256 }}"
+            exit 1
+          fi
+
+          # The package would install on the pin as-is, but the player it starts
+          # wants a newer Qt and media stack than the snapshot holds. The same
+          # repack the git builds went through puts that stack inside it.
+          SNAPSHOT=$(jq -r '.mirror_config.custom_servers[0].url // empty' user_configuration_offline.json \
+            | sed -n 's|.*/repos/\([0-9]\{4\}/[0-9]\{2\}/[0-9]\{2\}\).*|\1|p')
+          if ! printf '%s' "$SNAPSHOT" | grep -Eq '^[0-9]{4}/[0-9]{2}/[0-9]{2}$'; then
+            echo "::error::could not read the archive pin from user_configuration_offline.json"
+            exit 1
+          fi
+
+          bash .github/scripts/repack-orchard.sh "/tmp/up/$FILE" \
+            --snapshot "$SNAPSHOT" --out /tmp/up/out
+          PKG=$(find /tmp/up/out -name '*.pkg.tar.zst' -print -quit)
+          FILE=$(basename "$PKG")
+          echo "repacked: $FILE"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry run: would publish $FILE into methurepos"
+            exit 0
+          fi
+
+          work=$(mktemp -d)
+          install -d "$work/db"
+          cp /tmp/up/db/methurepos.db.tar.gz "$work/db/"
+          if [ -f /tmp/up/db/methurepos.files.tar.gz ]; then
+            cp /tmp/up/db/methurepos.files.tar.gz "$work/db/"
+          fi
+
+          # orchard-git is the canary this repository used to carry; upstream's
+          # package replaces it and the two conflict.
+          python3 - "$work/db/methurepos.db.tar.gz" orchard-git > /tmp/up/has-legacy.txt <<'PY'
+          import sys
+          import tarfile
+
+          db_path, wanted = sys.argv[1], sys.argv[2]
+          with tarfile.open(db_path, "r:gz") as db:
+              for member in db.getmembers():
+                  if not member.name.endswith("/desc"):
+                      continue
+                  lines = [l for l in db.extractfile(member).read().decode().splitlines() if l]
+                  fields, key = {}, None
+                  for line in lines:
+                      if line.startswith("%") and line.endswith("%"):
+                          key = line.strip("%")
+                      elif key and line != "":
+                          fields.setdefault(key, line)
+                  if fields.get("NAME") == wanted:
+                      print(wanted)
+                      break
+          PY
+          if [ -s /tmp/up/has-legacy.txt ]; then
+            echo "removing the obsolete orchard-git entry"
+            repo-remove "$work/db/methurepos.db.tar.gz" orchard-git
+          fi
+
+          before=$(tar -tzf "$work/db/methurepos.db.tar.gz" | grep -c '/desc$')
+          # No -p: upstream reset the version scheme (4.7.3 -> 3.0.0), and a
+          # mirror serves what upstream currently has.
+          repo-add -q "$work/db/methurepos.db.tar.gz" "$PKG"
+          after=$(tar -tzf "$work/db/methurepos.db.tar.gz" | grep -c '/desc$')
+
+          rm -f "$work/db/methurepos.db" "$work/db/methurepos.files"
+          cp -f "$work/db/methurepos.db.tar.gz" "$work/db/methurepos.db"
+          assets=("$work/db/methurepos.db" "$work/db/methurepos.db.tar.gz")
+          if [ -f "$work/db/methurepos.files.tar.gz" ]; then
+            cp -f "$work/db/methurepos.files.tar.gz" "$work/db/methurepos.files"
+            assets+=("$work/db/methurepos.files" "$work/db/methurepos.files.tar.gz")
+          fi
+
+          gh release upload mr "$PKG" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+          gh release view mr --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' > /tmp/up/assets.txt
+          grep -qx "$FILE" /tmp/up/assets.txt \
+            || { echo "::error::$FILE is not on the release"; exit 1; }
+
+          {
+            echo '### Orchard mirrored'
+            echo
+            echo "- $NAME ${{ steps.upstream.outputs.version }} attached as $FILE"
+            echo "- database entries: $before -> $after"
+            echo "- checksum and upstream signature verified"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "published $NAME ${{ steps.upstream.outputs.version }} ($before -> $after entries)"
