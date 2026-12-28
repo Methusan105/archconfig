@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: false
+      force:
+        description: 'Rebuild and republish even when methurepos already has this upstream version'
+        required: false
+        type: boolean
+        default: false
   schedule:
     # 05:23 UTC, after the nightly AUR run.
     - cron: '23 5 * * *'
@@ -43,6 +48,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+      FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || 'false' }}
 
     steps:
       - name: Checkout repository
@@ -164,7 +170,10 @@ jobs:
           upstream_base=${{ steps.upstream.outputs.version }}
           upstream_base=${upstream_base%-*}
 
-          if [ -n "$repo_base" ] && [ "$repo_base" = "$upstream_base" ]; then
+          if [ "$FORCE" = "true" ]; then
+            echo "action=publish" >> "$GITHUB_OUTPUT"
+            echo "forced: republishing ${{ steps.upstream.outputs.version }}"
+          elif [ -n "$repo_base" ] && [ "$repo_base" = "$upstream_base" ]; then
             echo "action=current" >> "$GITHUB_OUTPUT"
             echo "already at the upstream version"
           else
