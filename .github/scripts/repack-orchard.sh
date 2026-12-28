@@ -18,7 +18,7 @@ set -Eeuo pipefail
 #   repack-orchard.sh <package.pkg.tar.zst> --snapshot YYYY/MM/DD [--out DIR] [--force]
 
 usage() {
-    echo "usage: $0 <package.pkg.tar.zst> --snapshot YYYY/MM/DD [--out DIR] [--force]" >&2
+    echo "usage: $0 <package.pkg.tar.zst> --snapshot YYYY/MM/DD [--bundle full|media] [--pkgrel-suffix N] [--out DIR] [--force]" >&2
     exit 2
 }
 
@@ -26,11 +26,15 @@ pkg=''
 snapshot=''
 out='.'
 force=0
+bundle=full
+suffix=1
 
 while [ $# -gt 0 ]; do
     case $1 in
         --snapshot) snapshot=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
+        --bundle) bundle=$2; shift 2 ;;
+        --pkgrel-suffix) suffix=$2; shift 2 ;;
         --force) force=1; shift ;;
         -h|--help) usage ;;
         *) pkg=$1; shift ;;
@@ -39,6 +43,10 @@ done
 
 [ -n "$pkg" ] || usage
 [ -f "$pkg" ] || { echo "error: no such package: $pkg" >&2; exit 1; }
+case $bundle in
+    full|media) ;;
+    *) echo "error: --bundle wants 'full' (Qt + media) or 'media' (media only, Qt from the system)" >&2; exit 2 ;;
+esac
 [[ $snapshot =~ ^[0-9]{4}/[0-9]{2}/[0-9]{2}$ ]] || { echo "error: --snapshot wants YYYY/MM/DD" >&2; exit 2; }
 
 work=$(mktemp -d)
@@ -135,7 +143,14 @@ retry pacman --config "$work/pacman.conf" -Fy --noconfirm --disable-download-tim
 
 # The stack that has to travel with the package: it moves fast, changes soname
 # or ABI between snapshots, and is self-contained enough to carry.
-ROOTS=(qt6-base qt6-svg qt6-declarative qt6-multimedia qt6-multimedia-ffmpeg qt6-websockets ffmpeg openssl icu)
+if [ "$bundle" = media ]; then
+    # Qt stays the system's - the player declares qt6-*>=6.12 the way the git
+    # builds did, and only the media/crypto stack the pin cannot provide is
+    # carried.
+    ROOTS=(ffmpeg openssl)
+else
+    ROOTS=(qt6-base qt6-svg qt6-declarative qt6-multimedia qt6-multimedia-ffmpeg qt6-websockets ffmpeg openssl icu)
+fi
 
 # Anything the running system must own. glibc and the dynamic loader first: a
 # package that ships its own libc breaks every process it starts. Then the
@@ -256,12 +271,14 @@ echo "== libraries bundled: $bundled (unresolved: $skipped)"
 
 # Qt finds its plugins and QML modules through environment paths, so the trees
 # come along whole - a missing platform or multimedia plugin is a blank window.
-mkdir -p "$work/pkg/opt/orchard/qt6"
-for dir in plugins qml; do
-    if [ -d "$work/roots/usr/lib/qt6/$dir" ]; then
-        cp -a "$work/roots/usr/lib/qt6/$dir" "$work/pkg/opt/orchard/qt6/"
-    fi
-done
+if [ "$bundle" = full ]; then
+    mkdir -p "$work/pkg/opt/orchard/qt6"
+    for dir in plugins qml; do
+        if [ -d "$work/roots/usr/lib/qt6/$dir" ]; then
+            cp -a "$work/roots/usr/lib/qt6/$dir" "$work/pkg/opt/orchard/qt6/"
+        fi
+    done
+fi
 
 install -d "$work/pkg/opt/orchard/lib"
 cp -af "$work/bundle/lib/." "$work/pkg/opt/orchard/lib/"
@@ -274,30 +291,45 @@ cat > "$work/pkg/usr/bin/orchard" <<LAUNCHER
 #!/bin/sh
 export ORCHARD_PACKAGE_MANAGED=1
 export LD_LIBRARY_PATH="/opt/orchard/lib:/opt/orchard\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec $main_bin "\$@"
+LAUNCHER
+if [ "$bundle" = full ]; then
+    cat > "$work/pkg/usr/bin/orchard" <<LAUNCHER
+#!/bin/sh
+export ORCHARD_PACKAGE_MANAGED=1
+export LD_LIBRARY_PATH="/opt/orchard/lib:/opt/orchard\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export QT_PLUGIN_PATH="/opt/orchard/qt6/plugins\${QT_PLUGIN_PATH:+:\$QT_PLUGIN_PATH}"
 export QML2_IMPORT_PATH="/opt/orchard/qt6/qml\${QML2_IMPORT_PATH:+:\$QML2_IMPORT_PATH}"
 exec $main_bin "\$@"
 LAUNCHER
+fi
 chmod 755 "$work/pkg/usr/bin/orchard"
 
 # ------------------------------------------------------------------- metadata
 
 # Only what the system provides is a dependency now; the stack that used to be
 # demanded at a version the snapshot cannot offer travels inside the package.
-system_deps=(glibc gcc-libs libsecret webkit2gtk-4.1 hicolor-icon-theme)
+if [ "$bundle" = media ]; then
+    system_deps=(glibc gcc-libs 'qt6-base>=6.12' 'qt6-declarative>=6.12' 'qt6-multimedia>=6.12'
+        qt6-multimedia-ffmpeg qt6-websockets qt6-svg libsecret webkit2gtk-4.1 ffmpeg hicolor-icon-theme)
+    desc_suffix='carries its own media and crypto stack'
+else
+    system_deps=(glibc gcc-libs libsecret webkit2gtk-4.1 hicolor-icon-theme)
+    desc_suffix='carries its own Qt, media and crypto stack'
+fi
 
-python3 - "$work/pkg/.PKGINFO" "${system_deps[@]}" <<'PYINFO'
+python3 - "$work/pkg/.PKGINFO" "$suffix" "$desc_suffix" "${system_deps[@]}" <<'PYINFO'
 import sys
 
-path, *deps = sys.argv[1:]
+path, suffix, desc_suffix, *deps = sys.argv[1:]
 lines = open(path).read().splitlines()
 out = [l for l in lines if not l.startswith(('depend =', 'pkgdesc ='))]
 for i, line in enumerate(out):
     if line.startswith('pkgver = '):
         base, _, rel = line.split(' = ', 1)[1].rpartition('-')
-        out[i] = f'pkgver = {base}-{rel}.1'
+        out[i] = f'pkgver = {base}-{rel}.{suffix}'
         break
-out.append('pkgdesc = Music player for YouTube Music and Apple Music (carries its own Qt, media and crypto stack)')
+out.append(f'pkgdesc = Music player for YouTube Music and Apple Music ({desc_suffix})')
 for dep in deps:
     out.append(f'depend = {dep}')
 open(path, 'w').write('\n'.join(out) + '\n')
@@ -376,8 +408,10 @@ if [ "$missing" -gt 0 ]; then
     echo "error: $missing librar(ies) the package is meant to carry are missing" >&2
     exit 1
 fi
-case $qt_from in
-    "$work/pkg/opt/orchard/lib/"*|bundled:"$work/pkg/opt/orchard/lib/"*) ;;
-    *) echo "error: Qt does not resolve out of the bundled stack" >&2; exit 1 ;;
-esac
+if [ "$bundle" = full ]; then
+    case $qt_from in
+        "$work/pkg/opt/orchard/lib/"*|bundled:"$work/pkg/opt/orchard/lib/"*) ;;
+        *) echo "error: Qt does not resolve out of the bundled stack" >&2; exit 1 ;;
+    esac
+fi
 echo "== done"

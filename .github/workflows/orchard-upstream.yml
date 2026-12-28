@@ -196,8 +196,8 @@ jobs:
           fi
 
           # The package would install on the pin as-is, but the player it starts
-          # wants a newer Qt and media stack than the snapshot holds. The same
-          # repack the git builds went through puts that stack inside it.
+          # wants a newer media stack than the snapshot holds, and fetches Qt
+          # 6.12 from the system the way the git builds declared it.
           SNAPSHOT=$(jq -r '.mirror_config.custom_servers[0].url // empty' user_configuration_offline.json \
             | sed -n 's|.*/repos/\([0-9]\{4\}/[0-9]\{2\}/[0-9]\{2\}\).*|\1|p')
           if ! printf '%s' "$SNAPSHOT" | grep -Eq '^[0-9]{4}/[0-9]{2}/[0-9]{2}$'; then
@@ -205,8 +205,12 @@ jobs:
             exit 1
           fi
 
+          # Qt stays the system's - the player declares qt6-*>=6.12 the way the
+          # git builds did - and only the media/crypto stack the pin cannot
+          # provide travels inside. pkgrel 2 marks this layout so it replaces the
+          # fully bundled 1.1 on the release.
           bash .github/scripts/repack-orchard.sh "/tmp/up/$FILE" \
-            --snapshot "$SNAPSHOT" --out /tmp/up/out
+            --snapshot "$SNAPSHOT" --bundle media --pkgrel-suffix 2 --out /tmp/up/out
           PKG=$(find /tmp/up/out -name '*.pkg.tar.zst' -print -quit)
           FILE=$(basename "$PKG")
           echo "repacked: $FILE"
