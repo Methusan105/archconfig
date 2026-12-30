@@ -590,6 +590,21 @@ echo "=== Configuring GNOME-friendly user directories ==="
 sudo -u "$REAL_USER" mkdir -p "$USER_HOME/.config" "$USER_HOME/.local/share"
 
 #################################################
+# SPLIT-MP4-1.9G HELPER (movies repo)
+#################################################
+
+echo "=== Installing split-mp4-1.9g into ~/.local/bin ==="
+sudo -u "$REAL_USER" mkdir -p "$USER_HOME/.local/bin"
+if sudo -u "$REAL_USER" curl -fsSL \
+    "https://raw.githubusercontent.com/Methusan105/movies/main/split-mp4-1.9g" \
+    -o "$USER_HOME/.local/bin/split-mp4-1.9g"; then
+    sudo -u "$REAL_USER" chmod +x "$USER_HOME/.local/bin/split-mp4-1.9g"
+else
+    echo "WARNING: could not download split-mp4-1.9g (skipped)"
+    rm -f "$USER_HOME/.local/bin/split-mp4-1.9g"
+fi
+
+#################################################
 # APPLE SAN FRANCISCO FONTS SETUP
 #################################################
 echo "=== Installing Apple San Francisco Fonts ==="
