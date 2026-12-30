@@ -31,11 +31,15 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container:
-      image: archlinux:base-devel
+      image: archlinux:base-devel-20260802.0.566770
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Pin repositories to the August snapshot
+        run: |
+          printf 'Server = https://archive.archlinux.org/repos/2026/08/01/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist
 
       - name: Install build tools
         run: >-
