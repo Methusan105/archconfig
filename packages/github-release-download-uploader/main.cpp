@@ -57,6 +57,9 @@ const char* kApiVersion = "2022-11-28";
 
 constexpr int kProgressTickMs = 200;
 constexpr int kMaxRetries = 2;
+// GitHub refuses any release asset above 2 GiB (2,147,483,648 bytes); stay
+// clear of the edge so a part never lands on the wrong side of it.
+constexpr uint64_t kMaxAssetBytes = 2000000000ULL;
 constexpr int kMaxWorkers = 16;
 
 // Every message for the UI goes through this sink so the same engine can run
@@ -384,6 +387,8 @@ struct Xfer {
   int id = 0;
   std::string path;
   std::string name;
+  uint64_t offset = 0;  // start of this part inside the file
+  uint64_t length = 0;  // bytes carried by this part
   uint64_t total = 0;
   uint64_t sent = 0;
   uint64_t lastSent = 0;
@@ -453,14 +458,34 @@ class Engine : public std::enable_shared_from_this<Engine> {
         PostLog("Skipping " + path + " (not a regular file)", "warn");
         continue;
       }
-      auto* x = new Xfer();
-      x->id = nextId++;
-      x->path = path;
+      const uint64_t size = static_cast<uint64_t>(st.st_size);
       const size_t slash = path.find_last_of('/');
-      x->name = slash == std::string::npos ? path : path.substr(slash + 1);
-      x->total = static_cast<uint64_t>(st.st_size);
-      totalBytes_ += x->total;
-      jobs.push_back(x);
+      const std::string baseName = slash == std::string::npos ? path : path.substr(slash + 1);
+      const uint64_t parts =
+          size > kMaxAssetBytes ? (size + kMaxAssetBytes - 1) / kMaxAssetBytes : 1;
+      if (parts > 1)
+        PostLog(baseName + " is " + FormatSize(static_cast<double>(size)) +
+                    ", over GitHub's 2 GB per-asset limit: uploading it as " +
+                    std::to_string(parts) + " parts (" + baseName + ".001 …).",
+                "warn");
+      for (uint64_t part = 0; part < parts; ++part) {
+        auto* x = new Xfer();
+        x->id = nextId++;
+        x->path = path;
+        x->offset = part * kMaxAssetBytes;
+        x->length = std::min(kMaxAssetBytes, size - x->offset);
+        x->total = x->length;
+        if (parts > 1) {
+          char suffix[16];
+          std::snprintf(suffix, sizeof(suffix), ".%03llu",
+                        static_cast<unsigned long long>(part + 1));
+          x->name = baseName + suffix;
+        } else {
+          x->name = baseName;
+        }
+        totalBytes_ += x->total;
+        jobs.push_back(x);
+      }
     }
     if (jobs.empty()) {
       PostError("No valid files found to upload.");
@@ -541,7 +566,10 @@ class Engine : public std::enable_shared_from_this<Engine> {
 
   static size_t ReadCallback(char* buffer, size_t size, size_t nmemb, void* userp) {
     auto* x = static_cast<Xfer*>(userp);
-    const size_t want = size * nmemb;
+    const uint64_t left = x->length > x->issued ? x->length - x->issued : 0;
+    if (left == 0) return 0;
+    const size_t want = static_cast<size_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(size) * nmemb, left));
     x->file.read(buffer, static_cast<std::streamsize>(want));
     const std::streamsize got = x->file.gcount();
     if (got <= 0) return 0;
@@ -562,6 +590,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
     x->sent = 0;
     x->lastSent = 0;
     x->speed = 0.0;
+    x->issued = 0;
     x->samples.clear();
     x->file.close();
     x->file.clear();
@@ -570,6 +599,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
       PostLog("Cannot open " + x->path, "err");
       return false;
     }
+    if (x->offset > 0) x->file.seekg(static_cast<std::streamoff>(x->offset));
 
     const std::string url = kUploadBase + "/repos/" + repo_ + "/releases/" +
                             std::to_string(releaseId_) + "/assets?name=" + UrlEncode(x->name);
@@ -682,16 +712,41 @@ class Engine : public std::enable_shared_from_this<Engine> {
     }
 
     std::string why;
-    if (rc != CURLE_OK)
+    if (rc != CURLE_OK) {
       why = curl_easy_strerror(rc);
-    else if (!apiMessage.empty())
-      why = "HTTP " + std::to_string(code) + ": " + apiMessage;
-    else
-      why = "HTTP " + std::to_string(code);
+    } else {
+      // GitHub puts the useful part of a 422 in errors[].{field,code,message}.
+      std::string detail;
+      if (body.is_object() && body.contains("errors") && body["errors"].is_array()) {
+        for (const auto& e : body["errors"]) {
+          if (e.is_object()) {
+            const std::string ecode = e.value("code", std::string());
+            const std::string emsg = e.value("message", std::string());
+            const std::string efield = e.value("field", std::string());
+            std::string piece = !emsg.empty() ? emsg : ecode;
+            if (!efield.empty()) piece = efield + ": " + piece;
+            if (!piece.empty()) detail += (detail.empty() ? "" : "; ") + piece;
+          } else if (e.is_string()) {
+            detail += (detail.empty() ? "" : "; ") + e.get<std::string>();
+          }
+        }
+      }
+      if (detail.empty()) detail = apiMessage;
+      why = "HTTP " + std::to_string(code) + (detail.empty() ? "" : ": " + detail);
+      if (code == 422 && x->response.find("too_large") != std::string::npos)
+        why = "file is larger than GitHub's 2 GiB per-asset limit";
+      else if (code == 403) {
+        if (x->response.find("Resource not accessible") != std::string::npos)
+          why += " (the signed-in account cannot write to this repository)";
+      }
+    }
 
     // A dropped connection or a throttled socket should not cost 2 GB of
     // transfer: try again from the start a couple of times before giving up.
-    if (x->attempt < kMaxRetries) {
+    // A 4xx answer means GitHub rejected the request itself, so retrying it
+    // would only repeat the same rejection.
+    const bool transient = rc != CURLE_OK || code == 0 || code >= 500 || code == 429 || code == 408;
+    if (transient && x->attempt < kMaxRetries) {
       ++x->attempt;
       queue_.push_front(x);
       PostLog("Retrying " + x->name + " (attempt " + std::to_string(x->attempt + 1) + " of " +
