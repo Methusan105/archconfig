@@ -16,12 +16,16 @@ jobs:
   build-image:
     runs-on: ubuntu-latest
     container:
-      image: archlinux:latest
+      image: archlinux:base-20260802.0.566770
       options: --privileged
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Pin repositories to the August snapshot
+        run: |
+          printf 'Server = https://archive.archlinux.org/repos/2026/08/01/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist
 
       - name: Install tools
         run: pacman -Syu --noconfirm --needed pacman-contrib jq e2fsprogs util-linux arch-install-scripts github-cli

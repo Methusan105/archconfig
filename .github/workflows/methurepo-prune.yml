@@ -37,13 +37,17 @@ jobs:
   prune:
     runs-on: ubuntu-latest
     container:
-      image: archlinux:latest
+      image: archlinux:base-20260802.0.566770
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
 
     steps:
+      - name: Pin repositories to the August snapshot
+        run: |
+          printf 'Server = https://archive.archlinux.org/repos/2026/08/01/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist
+
       - name: Install tools
         run: pacman -Syu --noconfirm --needed github-cli pacman-contrib python
 
