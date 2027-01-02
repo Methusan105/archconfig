@@ -27,6 +27,10 @@ on:
         required: false
         type: boolean
         default: false
+      snapshot:
+        description: 'Archive snapshot for the bundled media stack (empty = the first that has ffmpeg 9, 2026/11/17)'
+        required: false
+        type: string
   schedule:
     # 05:23 UTC, after the nightly AUR run.
     - cron: '23 5 * * *'
@@ -49,6 +53,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
       FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || 'false' }}
+      BUNDLE_SNAPSHOT: ${{ inputs.snapshot }}
 
     steps:
       - name: Checkout repository
@@ -208,13 +213,12 @@ jobs:
             exit 1
           fi
 
-          # The package would install on the pin as-is, but the player it starts
-          # wants a newer media stack than the snapshot holds, and fetches Qt
-          # 6.12 from the system the way the git builds declared it.
-          SNAPSHOT=$(jq -r '.mirror_config.custom_servers[0].url // empty' user_configuration_offline.json \
-            | sed -n 's|.*/repos/\([0-9]\{4\}/[0-9]\{2\}/[0-9]\{2\}\).*|\1|p')
+          # The bundle is not the desktop's snapshot: it carries the libraries the
+          # player links against (ffmpeg 9, OpenSSL 4), which the 08/01 desktop
+          # snapshot does not have. 2026/11/17 is the first snapshot that does.
+          SNAPSHOT=${BUNDLE_SNAPSHOT:-2026/11/17}
           if ! printf '%s' "$SNAPSHOT" | grep -Eq '^[0-9]{4}/[0-9]{2}/[0-9]{2}$'; then
-            echo "::error::could not read the archive pin from user_configuration_offline.json"
+            echo "::error::BUNDLE_SNAPSHOT '$SNAPSHOT' is not a YYYY/MM/DD date"
             exit 1
           fi
 

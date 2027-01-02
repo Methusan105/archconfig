@@ -80,7 +80,7 @@ Arch has no stable branch, so both archinstall configs point at a dated snapshot
 of the official repositories instead:
 
 ```
-https://archive.archlinux.org/repos/2026/11/17/$repo/os/$arch
+https://archive.archlinux.org/repos/2026/08/01/$repo/os/$arch
 ```
 
 Every package comes from the same day, so nothing is ever half-upgraded, and the

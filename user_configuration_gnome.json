@@ -27,7 +27,7 @@
         "custom_repositories": [],
         "custom_servers": [
             {
-                "url": "https://archive.archlinux.org/repos/2026/11/17/$repo/os/$arch"
+                "url": "https://archive.archlinux.org/repos/2026/08/01/$repo/os/$arch"
             }
         ],
         "mirror_regions": {},
